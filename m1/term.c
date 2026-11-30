@@ -511,7 +511,9 @@ void term_run(App *app)
     Screen screen;
     int have;
 
-    signal(SIGINT, on_stop);
+    /* Ctrl-C is copy. raw() already delivers it as a key. Ignore the signal
+       so a terminal that still has ISIG does not quit the program. */
+    signal(SIGINT, SIG_IGN);
     signal(SIGTERM, on_stop);
     write(STDOUT_FILENO, "\033]0;MIA SEQ 1\007", 14);
     write(STDOUT_FILENO, "\033[>4;1m", 7);

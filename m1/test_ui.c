@@ -167,10 +167,10 @@ int main(void)
     expect(has(&screen, "  0 >C2#"), "octave down", &screen);
     expect(!has(&screen, "  0 >C3#"), "octave cleared", &screen);
 
-    k = ch_key('E');
+    k = ch_key('D');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "E2"), "letter", &screen);
+    expect(has(&screen, "E4"), "letter", &screen);
 
     audio = (short *)calloc(44100 * 2, sizeof(short));
     app_audio_fill(app, audio, 2000);
@@ -280,10 +280,10 @@ int main(void)
     app_draw(app, &screen);
     expect(has(&screen, "Saved"), "save from the name", &screen);
 
-    k = ch_key('C');
+    k = ch_key('A');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "C2"), "edited after save", &screen);
+    expect(has(&screen, "C4"), "edited after save", &screen);
 
     k = ctrl_key('o');
     app_key(app, &k);
@@ -297,7 +297,7 @@ int main(void)
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "Opened"), "opened hint", &screen);
-    expect(has(&screen, "E2"), "project restored", &screen);
+    expect(has(&screen, "E4"), "project restored", &screen);
     expect(has(&screen, "61.00"), "tempo restored", &screen);
 
     k = ch_key(']');
@@ -314,7 +314,7 @@ int main(void)
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "1 CH1"), "back to channel one", &screen);
-    k = ctrl_key('i');
+    k = ch_key('g');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "kit 1"), "kit above track 1", &screen);
@@ -348,28 +348,30 @@ int main(void)
         k = kind_key(KEYIN_RIGHT, 0);
         app_key(app, &k);
     }
-    k = ch_key('C');
+    k = ctrl_key('c');
+    k.shift = 1;
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "Copied"), "copy value", &screen);
-    expect(has(&screen, "E2"), "copy did not type a note", &screen);
+    expect(has(&screen, "E4"), "copy did not type a note", &screen);
     k = kind_key(KEYIN_DOWN, 0);
     app_key(app, &k);
-    k = ch_key('V');
+    k = ctrl_key('v');
+    k.shift = 1;
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "Pasted"), "paste value", &screen);
     expect(has(&screen, "rest    100"), "pasted volume", &screen);
     k = ch_key('R');
     app_key(app, &k);
-    k = ch_key('y');
+    k = ctrl_key('c');
     app_key(app, &k);
     k = kind_key(KEYIN_DOWN, 0);
     app_key(app, &k);
-    k = ch_key('U');
+    k = ctrl_key('v');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "  1  E2"), "pasted line", &screen);
+    expect(has(&screen, "  1  E4"), "pasted line", &screen);
 
     k = ch_key('f');
     app_key(app, &k);
@@ -411,9 +413,7 @@ int main(void)
     k = ch_key(' ');
     app_key(app, &k);
 
-    k = ch_key('2');
-    k.ctrl = 1;
-    k.shift = 1;
+    k = ch_key('g');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "tune"), "instrument tune", &screen);
@@ -423,7 +423,7 @@ int main(void)
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "scene 1"), "scene page", &screen);
-    k = ch_key('~');
+    k = ctrl_key('e');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "WAV"), "wav page", &screen);
@@ -454,16 +454,32 @@ int main(void)
     app_draw(app, &screen);
     expect(has(&screen, "pat 2"), "next pattern", &screen);
     expect(has(&screen, "16 steps"), "pattern length", &screen);
-    k = ch_key('I');
+    k = ctrl_key('i');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "17 steps"), "shift-i inserts", &screen);
-    k = kind_key(KEYIN_DELETE, 1);
+    expect(has(&screen, "17 steps"), "ctrl-i inserts", &screen);
+    k = kind_key(KEYIN_DELETE, 0);
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "16 steps"), "shift-delete removes the step", &screen);
 
-    k = ch_key('q');
+    screen_close(&screen);
+    screen_open(&screen, 130, 40);
+    app_draw(app, &screen);
+    expect(has(&screen, "BPM 140"), "status bpm", &screen);
+    expect(has(&screen, "oct"), "status octave", &screen);
+    for (i = 0; i < 9; i++) {
+        k = kind_key(KEYIN_RIGHT, 0);
+        app_key(app, &k);
+    }
+    app_draw(app, &screen);
+    expect(has(&screen, "probability"), "command key", &screen);
+    k = ch_key('l');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "*"), "loop mark", &screen);
+
+    k = ctrl_key('q');
     app_key(app, &k);
     expect(app_quit(app), "quit", NULL);
 

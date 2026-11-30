@@ -992,9 +992,43 @@ static int play_len(const MiaChannel *ch)
     return n;
 }
 
+static int loop_bounds(const MiaChannel *ch, int length, int *lo, int *hi)
+{
+    int a;
+    int b;
+
+    if (ch == 0 || !ch->loopOn || (int)ch->playPat != (int)ch->loopPat)
+        return 0;
+    if (length < 1)
+        length = 1;
+    a = (int)ch->loopLo;
+    b = (int)ch->loopHi;
+    if (a < 0)
+        a = 0;
+    if (b < 0)
+        b = 0;
+    if (a >= length)
+        a = length - 1;
+    if (b >= length)
+        b = length - 1;
+    if (a > b) {
+        int t;
+
+        t = a;
+        a = b;
+        b = t;
+    }
+    *lo = a;
+    *hi = b;
+    return 1;
+}
+
 static unsigned long pat_row(const MiaChannel *ch, unsigned long step, int length)
 {
     unsigned long rel;
+    int lo;
+    int hi;
+    int span;
 
     if (length < 1)
         length = 1;
@@ -1002,7 +1036,20 @@ static unsigned long pat_row(const MiaChannel *ch, unsigned long step, int lengt
         rel = step - ch->patOrigin;
     else
         rel = step;
+    if (loop_bounds(ch, length, &lo, &hi)) {
+        span = hi - lo + 1;
+        if (span < 1)
+            span = 1;
+        return (unsigned long)lo + (rel % (unsigned long)span);
+    }
     return rel % (unsigned long)length;
+}
+
+unsigned long mia_heard_row(const MiaChannel *ch, unsigned long step)
+{
+    if (ch == 0)
+        return 0;
+    return pat_row(ch, step, play_len(ch));
 }
 
 static int cmd_slot(const MiaStep *st, int kind, int *arg)
@@ -1940,8 +1987,17 @@ static void apply_slide(MiaEngine *e, MiaVoice *v, MiaChannel *ch, const MiaStep
     next = row + 1;
     if (length < 1)
         length = 1;
-    if (next >= length)
-        next = 0;
+    {
+        int lo;
+        int hi;
+
+        if (loop_bounds(ch, length, &lo, &hi)) {
+            if (next > hi)
+                next = lo;
+        } else if (next >= length) {
+            next = 0;
+        }
+    }
     copy_step(&there, play_pat(ch), (unsigned long)next);
     samples = samples_between(e, ch, v->stepIndex, length);
     if (samples < 1)
@@ -2036,6 +2092,9 @@ static void take_queue(MiaChannel *ch, const MiaVoice *v, unsigned long step)
         ch->patOrigin = step;
         return;
     }
+    /* A marked loop repeats those rows and does not advance the queue. */
+    if (ch->loopOn && (int)ch->playPat == (int)ch->loopPat)
+        return;
     length = play_len(ch);
     prev = pat_row(ch, v->stepIndex, length);
     now = pat_row(ch, step, length);
@@ -2304,6 +2363,28 @@ void mia_preview(MiaEngine *e, int channel, unsigned char note)
     play_row(e, channel, &st, inst, smp, nframes, &bend, 0);
 }
 
+void mia_preview_wav(MiaEngine *e, int channel, const short *pcm, unsigned long frames)
+{
+    MiaStep st;
+    MiaBend bend;
+
+    if (e == 0 || pcm == 0 || frames == 0)
+        return;
+    if (channel < 0 || channel >= MIA_CHANNELS)
+        return;
+    e->hear = pcm;
+    e->hearFrames = frames;
+    e->hearCh = channel;
+    memset(&st, 0, sizeof st);
+    st.note = 60;
+    st.amp = 180;
+    st.pan = 128;
+    st.dur = 1500;
+    st.sus = 800;
+    bend_clear(&bend);
+    play_row(e, channel, &st, MIA_WAV, pcm, frames, &bend, 0);
+}
+
 static void bend_add(MiaBend *b, int dest, int offset)
 {
     if (offset == 0)
@@ -2562,6 +2643,10 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             if (kit != 0 && kit->instrument == MIA_WAV && kit->sample != 0) {
                 snap[c] = kit->sample;
                 snapN[c] = kit->sampleFrames;
+            }
+            if (e->hear != 0 && c == e->hearCh && e->hearFrames > 0) {
+                snap[c] = e->hear;
+                snapN[c] = e->hearFrames;
             }
             if (snap[c] == 0)
                 snapN[c] = 0;

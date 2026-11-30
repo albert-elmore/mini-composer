@@ -228,6 +228,10 @@ typedef struct MiaChannel {
     unsigned char chainLeft;    /* loops still to go on that line */
     MiaChainLine chain[MIA_CHAIN];
     unsigned long patOrigin;    /* absolute step where playPat row 0 began. Not saved */
+    unsigned char loopOn;       /* audition loop. Not saved */
+    unsigned char loopPat;
+    unsigned short loopLo;
+    unsigned short loopHi;
     MiaPattern pat[MIA_PATTERNS];
     const short *sample;
     unsigned long sampleFrames;
@@ -358,6 +362,9 @@ typedef struct MiaEngine {
     long envLeft[MIA_PLAY_ENVS];
     long envTotal[MIA_PLAY_ENVS];
     int envLevel[MIA_PLAY_ENVS];          /* 0..255 */
+    const short *hear;          /* sample audition, or null */
+    unsigned long hearFrames;
+    int hearCh;
 } MiaEngine;
 
 int mia_hz_from_note(int note);
@@ -384,6 +391,8 @@ void mia_clock_from_anchor(MiaClockPos *pos,
     int running);
 
 void mia_preview(MiaEngine *e, int channel, unsigned char note);
+void mia_preview_wav(MiaEngine *e, int channel, const short *pcm, unsigned long frames);
+unsigned long mia_heard_row(const MiaChannel *ch, unsigned long step);
 void mia_render(MiaEngine *e, short *interleaved, int frames,
     MiaClockPos *pos, unsigned int tempo, unsigned int meter, int running);
 

@@ -129,6 +129,9 @@ struct App {
     unsigned long long hintUntil;
     int quit;
     int playKeys;
+    int keyOct;                 /* octave of the keyboard, shown in the side panel */
+    short *hearPcm;
+    unsigned long hearFrames;
     Picker pick;
     void *undoHist[100];
     int undoN;
@@ -574,6 +577,7 @@ static void commit_digits(App *a);
 static void launch_scene_at(App *a, int s);
 static int place_cmd(App *a, int kind, int arg, int keep);
 static void put_str(Screen *s, int x, int y, const char *str, int hx, int hw);
+static int piano_pc(int ch);
 
 static void move_col(App *a, int d)
 {
@@ -1063,28 +1067,25 @@ static int letter_class(int ch)
 
 static void type_letter(App *a, int ch)
 {
-    unsigned char *p;
     int pc;
-    int cur;
-    int sharp;
 
-    pc = letter_class(ch);
+    pc = piano_pc(ch);
     if (pc < 0)
         return;
-    p = field_ptr(a);
-    if (p == NULL)
-        return;
-    cur = 0;
-    if (*p > 0 && *p < 128)
-        cur = (int)(*p % 12);
-    sharp = (cur == 1 || cur == 3 || cur == 6 || cur == 8 || cur == 10);
-    if (a->song.ch[a->ch].instrument == MIA_NOISE && (*p == 0 || *p >= 128)) {
-        put_note(a, make_note(pc, highest_octave(pc)));
-        return;
-    }
-    if (sharp && (pc == 0 || pc == 2 || pc == 5 || pc == 7 || pc == 9))
-        pc += 1;
-    put_note(a, make_note(pc, octave_of(*p)));
+    put_note(a, make_note(pc, a->keyOct));
+}
+
+static void bump_key_oct(App *a, int dir)
+{
+    char msg[32];
+
+    a->keyOct += dir;
+    if (a->keyOct < 0)
+        a->keyOct = 0;
+    if (a->keyOct > 8)
+        a->keyOct = 8;
+    snprintf(msg, sizeof msg, "Octave %d", a->keyOct);
+    hint(a, msg);
 }
 
 static void set_octave(App *a, int oct)
@@ -2053,8 +2054,9 @@ static void nudge_bpm(App *a, int deltaBpm)
 
 static int knob_max(const App *a)
 {
-    if (on_seq(a))
-        return KNOB_N - 1;
+    /* 0 vol, 1 bpm, 2 slide, 3 scene, 5 meter, 6 nudge, 7 jam. 4 stays the kit field. */
+    if (on_seq(a) || on_scene(a) || on_chain(a) || on_kit(a))
+        return 7;
     return 2;
 }
 
@@ -2088,6 +2090,9 @@ static void nudge_kit_knob(App *a, int delta)
         hint(a, "Pattern uses that kit");
 }
 
+static void nudge_meter(App *a, int delta);
+static void nudge_ms(App *a, int deltaMs);
+
 static void nudge_knob(App *a, int small, int delta)
 {
     int step;
@@ -2101,7 +2106,14 @@ static void nudge_knob(App *a, int small, int delta)
         nudge_scene_knob(a, delta);
     else if (a->knob == 4)
         nudge_kit_knob(a, delta);
-    else
+    else if (a->knob == 5)
+        nudge_meter(a, delta);
+    else if (a->knob == 6)
+        nudge_ms(a, small ? delta : delta * 10);
+    else if (a->knob == 7) {
+        a->jamOn = a->jamOn ? 0 : 1;
+        hint(a, a->jamOn ? "Jam Sync on" : "Jam Sync off");
+    } else
         nudge_master(a, step);
 }
 
@@ -2874,6 +2886,7 @@ static void write_project(App *a, const char *path)
         return;
     }
     a->pick.on = 0;
+    a->engine.hear = 0;
     hint(a, "Saved");
 }
 
@@ -2985,6 +2998,7 @@ done:
     a->row = 0;
     a->top = 0;
     a->pick.on = 0;
+    a->engine.hear = 0;
     clamp_cursor(a);
     hint(a, "Opened");
 }
@@ -3123,6 +3137,7 @@ static void load_wav_path(App *a, const char *path)
         free(old);
     }
     a->pick.on = 0;
+    a->engine.hear = 0;
     if (truncated)
         hint(a, "Loaded the first 30 seconds");
     else {
@@ -3204,12 +3219,50 @@ static void append_text(App *a, int ch)
     a->pick.text[n + 1] = 0;
 }
 
+static void audition_file(App *a)
+{
+    char path[PATH_MAX];
+    char err[80];
+    char name[32];
+    short *pcm;
+    long frames;
+    int truncated;
+    int ch;
+
+    if (a->pick.sel < 0 || a->pick.sel >= a->pick.count)
+        return;
+    if (a->pick.ents[a->pick.sel].dir) {
+        hint(a, "That is a folder");
+        return;
+    }
+    if (join_path(path, (int)sizeof path, a->pick.dir, a->pick.ents[a->pick.sel].name) != 0) {
+        hint(a, "Path is too long");
+        return;
+    }
+    pcm = read_wav(path, &frames, &truncated, err, (int)sizeof err, name, (int)sizeof name);
+    if (pcm == NULL) {
+        hint(a, err[0] != 0 ? err : "Not a sample");
+        return;
+    }
+    free(a->hearPcm);
+    a->hearPcm = pcm;
+    a->hearFrames = (unsigned long)frames;
+    ch = a->ch;
+    if (on_kit(a) && a->kit >= 0 && a->kit < MIA_CHANNELS)
+        ch = a->kit;
+    if (ch < 0 || ch >= MIA_CHANNELS)
+        ch = 0;
+    mia_preview_wav(&a->engine, ch, pcm, a->hearFrames);
+    hint(a, truncated ? "Audition, first 30 seconds" : "Audition");
+}
+
 static void picker_key(App *a, const KeyIn *k)
 {
     int ch;
 
     if (k->kind == KEYIN_ESCAPE) {
         a->pick.on = 0;
+        a->engine.hear = 0;
         return;
     }
     if (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN) {
@@ -3283,6 +3336,10 @@ static void picker_key(App *a, const KeyIn *k)
         return;
     }
     ch = (k->kind == KEYIN_CHAR) ? k->ch : -1;
+    if ((ch == 'a' || ch == 'A') && !k->shift && !k->ctrl && !k->meta) {
+        audition_file(a);
+        return;
+    }
     if (ch < 32 || ch > 126 || k->ctrl || k->meta)
         return;
     if (a->pick.mode == PICK_SAVE) {
@@ -4116,10 +4173,10 @@ static int nav_dir(int ch)
 }
 
 /*
- * Pages sit on a map. ctrl-i j k l walks it.
- * k1  k2  k3  k4  k5  k6  k7  k8
- * tr1 tr2 tr3 tr4 tr5 tr6 tr7 tr8
- * mix jam scene chain help wav
+ * Pages sit on a map. ctrl-j k l i walks it. On a pattern, ctrl-i inserts a line.
+ * k1    k2    k3    k4   k5 k6 k7 k8
+ * tr1   tr2   tr3   tr4  tr5 tr6 tr7 tr8
+ * scene chain help  wav
  * A kit cell is MAP_KIT plus the column. The kit holds the instrument, LFOs, and envelopes.
  */
 #define MAP_ROWS 3
@@ -4129,8 +4186,8 @@ static int nav_dir(int ch)
 static int page_at(int row, int col)
 {
     static const int under[MAP_COLS] = {
-        PAGE_MIX, PAGE_JAM, PAGE_SCENE, PAGE_CHAIN,
-        PAGE_HELP, PAGE_WAV, -1, -1
+        PAGE_SCENE, PAGE_CHAIN, PAGE_HELP, PAGE_WAV,
+        -1, -1, -1, -1
     };
 
     if (row < 0 || col < 0 || row >= MAP_ROWS || col >= MAP_COLS)
@@ -4255,27 +4312,15 @@ static void move_page(App *a, int dir)
     open_cell(a, next);
 }
 
-/* 0 ctrl, 1 shift, 2 ctrl-shift. Digit is 0..9. */
-static int bank_page(int digit, int bank)
+/* Ctrl-digit. Shift used to open pages. It types now. */
+static int bank_page(int digit)
 {
     static const int ctrlb[10] = {
         PAGE_CHAIN, 0, 1, 2, 3, 4, 5, 6, 7, PAGE_SCENE
     };
-    static const int shiftb[10] = {
-        0, PAGE_KIT, PAGE_KIT, PAGE_KIT, PAGE_KIT, PAGE_MIX, PAGE_JAM, PAGE_HELP,
-        PAGE_SCENE, PAGE_CHAIN
-    };
-    static const int both[10] = {
-        0, PAGE_HELP, PAGE_KIT, PAGE_KIT, PAGE_KIT, PAGE_KIT, PAGE_MIX, PAGE_JAM,
-        PAGE_SCENE, PAGE_CHAIN
-    };
 
     if (digit < 0 || digit > 9)
         return -1;
-    if (bank == 2)
-        return both[digit];
-    if (bank == 1)
-        return shiftb[digit];
     return ctrlb[digit];
 }
 
@@ -4331,24 +4376,13 @@ static int piano_pc(int ch)
 
 static void play_piano(App *a, int pc)
 {
-    unsigned char *p;
-    int oct;
     int note;
     int ch;
 
-    if (!is_note_col(a->col))
-        a->col = 0;
-    p = field_ptr(a);
-    oct = 5;
-    if (p != 0 && *p >= 1 && *p <= 127)
-        oct = (int)(*p) / 12;
-    note = oct * 12 + pc;
-    if (note < 1)
-        note = 1;
-    if (note > 127)
-        note = 127;
-    put_note(a, (unsigned char)note);
+    note = (int)make_note(pc, a->keyOct);
     ch = a->ch;
+    if (on_kit(a) && a->kit >= 0 && a->kit < MIA_CHANNELS)
+        ch = a->kit;
     if (ch < 0 || ch >= MIA_CHANNELS)
         ch = 0;
     mia_preview(&a->engine, ch, (unsigned char)note);
@@ -4493,6 +4527,196 @@ static void hist_redo(App *a)
     hint(a, "Redo");
 }
 
+static int shift_span(const App *a)
+{
+    if (on_seq(a) && a->col == 0 && a->song.ch[a->ch].hzMode
+            && a->song.ch[a->ch].instrument != MIA_NOISE)
+        return 100;
+    if (note_octave_step(a))
+        return 12;
+    return 10;
+}
+
+static void nudge_shift(App *a, int ch)
+{
+    int lower;
+    int dir;
+    int big;
+    int step;
+
+    lower = ch;
+    if (lower >= 'A' && lower <= 'Z')
+        lower = lower - 'A' + 'a';
+    big = (lower == 'u' || lower == 'i');
+    if (lower == 'k' || lower == 'u')
+        dir = -1;
+    else if (lower == 'l' || lower == 'i')
+        dir = 1;
+    else
+        return;
+    step = big ? shift_span(a) : 1;
+    if (on_seq(a))
+        nudge_cell(a, dir * step);
+    else if (on_ins(a))
+        nudge_ins(a, big ? 0 : 1, dir);
+    else if (on_chain(a))
+        nudge_chain(a, dir * step);
+    else if (on_kit(a))
+        kit_nudge(a, big ? 0 : 1, dir);
+    else if (on_scene(a))
+        nudge_scene(a, dir * (big ? 10 : 1));
+    else if (on_env(a))
+        cycle_env(a, dir * step);
+    else if (on_lfo(a))
+        cycle_lfo(a, dir * step);
+    else if (on_wav(a))
+        wav_nudge(a, dir * (big ? 10 : 1));
+}
+
+static void cursor_edge(App *a, int bottom)
+{
+    commit_digits(a);
+    a->knob = -1;
+    if (on_lfo(a))
+        a->lfo = bottom ? MIA_LFOS - 1 : 0;
+    else if (on_env(a))
+        a->env = bottom ? MIA_ENVS - 1 : 0;
+    else if (on_kit(a))
+        a->kitRow = bottom ? KIT_ROWS - 1 : 0;
+    else if (on_scene(a))
+        a->row = bottom ? MIA_SCENES - 1 : 0;
+    else if (on_chain(a))
+        a->row = bottom ? MIA_CHAIN - 1 : 0;
+    else if (on_help(a)) {
+        int n;
+
+        n = help_count();
+        a->helpTop = bottom ? n - 1 : 0;
+        if (a->helpTop < 0)
+            a->helpTop = 0;
+    } else if (on_wav(a))
+        a->row = bottom ? 3 : 0;
+    else {
+        int n;
+
+        n = edit_of(a)->length;
+        if (n < 1)
+            n = 1;
+        a->row = bottom ? n - 1 : 0;
+    }
+    clamp_cursor(a);
+    reveal(a);
+}
+
+static void toggle_loop(App *a)
+{
+    MiaChannel *ch;
+    int lo;
+    int hi;
+    int n;
+
+    if (!on_seq(a))
+        return;
+    ch = &a->song.ch[a->ch];
+    n = (int)edit_of(a)->length;
+    if (n < 1)
+        n = 1;
+    if (ch->loopOn && (int)ch->loopPat == (int)ch->editPat) {
+        ch->loopOn = 0;
+        hint(a, "Loop cleared");
+        return;
+    }
+    if (a->visual) {
+        lo = range_lo(a);
+        hi = range_hi(a);
+        a->visual = 0;
+    } else {
+        lo = a->row;
+        hi = a->row;
+    }
+    if (lo < 0)
+        lo = 0;
+    if (hi >= n)
+        hi = n - 1;
+    if (lo > hi) {
+        int t;
+
+        t = lo;
+        lo = hi;
+        hi = t;
+    }
+    ch->loopOn = 1;
+    ch->loopPat = ch->editPat;
+    ch->loopLo = (unsigned short)lo;
+    ch->loopHi = (unsigned short)hi;
+    hint(a, "Loop set");
+}
+
+static void clear_pattern(App *a)
+{
+    MiaPattern *pat;
+    MiaChannel *ch;
+    int i;
+
+    if (a->ch < 0 || a->ch >= MIA_CHANNELS)
+        return;
+    ch = &a->song.ch[a->ch];
+    pat = &ch->pat[ch->editPat < MIA_PATTERNS ? ch->editPat : 0];
+    for (i = 0; i < MIA_MAX_ROWS; i++)
+        memset(&pat->step[i], 0, sizeof(MiaStep));
+    pat->length = 8;
+    if (ch->loopOn && ch->loopPat == ch->editPat)
+        ch->loopOn = 0;
+    a->row = 0;
+    a->col = 0;
+    a->visual = 0;
+    a->digits = -1;
+    a->digitN = 0;
+    clamp_cursor(a);
+    reveal(a);
+    hint(a, "Pattern cleared");
+}
+
+static void new_project(App *a)
+{
+    release_samples(&a->song);
+    free(a->hearPcm);
+    a->hearPcm = 0;
+    a->hearFrames = 0;
+    a->engine.hear = 0;
+    hist_clear(a->undoHist, &a->undoN);
+    hist_clear(a->redoHist, &a->redoN);
+    mia_song_init(&a->song);
+    mia_engine_init(&a->engine, &a->song, a->noise);
+    jam_init(&a->clock, 1);
+    jam_set_tempo(&a->clock, a->song.tempo, app_now());
+    jam_reanchor(&a->clock, 0, app_now());
+    a->page = 0;
+    a->ch = 0;
+    a->row = 0;
+    a->col = 0;
+    a->knob = -1;
+    a->digits = -1;
+    a->digitN = 0;
+    a->visual = 0;
+    a->playKeys = 0;
+    a->top = 0;
+    a->jamOn = 0;
+    a->keyOct = 4;
+    a->haveBlock = 0;
+    a->haveLine = 0;
+    a->haveCell = 0;
+    a->pick.on = 0;
+    hint(a, "New project");
+}
+
+static int shift_edit_key(int ch)
+{
+    if (ch >= 'A' && ch <= 'Z')
+        ch = ch - 'A' + 'a';
+    return ch == 'k' || ch == 'l' || ch == 'u' || ch == 'i';
+}
+
 static void dispatch(App *a, const KeyIn *k)
 {
     int ch;
@@ -4505,7 +4729,7 @@ static void dispatch(App *a, const KeyIn *k)
     if (k->kind == KEYIN_CHAR && k->ctrl && !k->meta) {
         int dir;
 
-        if (ch == 'q' || ch == 'c') {
+        if (ch == 'q') {
             a->quit = 1;
             return;
         }
@@ -4517,42 +4741,99 @@ static void dispatch(App *a, const KeyIn *k)
             picker_start(a, PICK_SAVE);
             return;
         }
+        if (ch == 'e') {
+            goto_page(a, PAGE_WAV);
+            return;
+        }
+        if (!a->pick.on && shift && (ch == 'c' || ch == 'v')) {
+            if (ch == 'c')
+                copy_cell(a);
+            else
+                paste_cell(a);
+            return;
+        }
+        if (!a->pick.on && ch == 'c') {
+            if (on_seq(a) && a->visual)
+                copy_block(a);
+            else {
+                a->haveBlock = 0;
+                copy_line(a);
+            }
+            return;
+        }
+        if (!a->pick.on && ch == 'v') {
+            if (a->haveBlock)
+                paste_block(a);
+            else
+                paste_line(a);
+            return;
+        }
+        if (!a->pick.on && ch == 'i' && on_seq(a)) {
+            insert_below(a);
+            return;
+        }
         if (!a->pick.on && (dir = nav_dir(ch)) != 0) {
             move_page(a, dir);
             return;
         }
-        if (!a->pick.on && ch >= '0' && ch <= '9') {
-            goto_page(a, bank_page(ch - '0', shift ? 2 : 0));
+        if (!a->pick.on && !shift && ch >= '0' && ch <= '9') {
+            goto_page(a, bank_page(ch - '0'));
             return;
         }
     }
-    if (!a->pick.on && shift && !k->ctrl && !k->meta && ch >= '0' && ch <= '9' && !typing_digits(a)) {
-        goto_page(a, bank_page(ch - '0', 1));
+    if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'c' || ch == 'C')) {
+        clear_pattern(a);
         return;
     }
-    if (!a->pick.on && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta && (ch == 'p' || ch == 'P') && !shift
-            && !(on_seq(a) && a->haveBlock)) {
+    if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'n' || ch == 'N')) {
+        new_project(a);
+        return;
+    }
+    if (!a->pick.on && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta && (ch == 'p' || ch == 'P') && !shift) {
         a->playKeys = a->playKeys ? 0 : 1;
-        hint(a, a->playKeys ? "Keys play" : "Keys off");
+        hint(a, a->playKeys ? "Piano on" : "Piano off");
         return;
     }
-    if (!a->pick.on && a->playKeys && on_seq(a) && k->kind == KEYIN_CHAR
-            && !k->ctrl && !k->meta && !shift) {
+    if (!a->pick.on && a->playKeys && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta) {
+        int c;
         int pc;
 
-        pc = piano_pc(ch);
-        if (pc >= 0) {
-            play_piano(a, pc);
+        c = ch;
+        if (c >= 'A' && c <= 'Z')
+            c = c - 'A' + 'a';
+        if (!shift && (c == 'z' || c == 'x')) {
+            bump_key_oct(a, c == 'z' ? -1 : 1);
             return;
         }
+        if (!shift) {
+            pc = piano_pc(c);
+            if (pc >= 0) {
+                play_piano(a, pc);
+                return;
+            }
+        }
+        if ((c >= 'a' && c <= 'z') || (ch >= '0' && ch <= '9'))
+            return;
+    }
+    if (!a->pick.on && shift && !k->ctrl && !k->meta && shift_edit_key(ch)) {
+        nudge_shift(a, ch);
+        return;
+    }
+    if (!a->pick.on && !k->ctrl && !k->meta && (ch == '_' || ch == '+')) {
+        bump_key_oct(a, ch == '_' ? -1 : 1);
+        return;
     }
     moved = *k;
-    /* Option-i j k l still move. Ctrl-i j k l walk the page map, above. */
+    /* Option-i j k l still edit. Unshifted l sets the loop, so it stays a letter.
+       Shift-k l u i already edited a value, above. */
     if (!a->pick.on && !moved.ctrl && moved.kind == KEYIN_CHAR) {
         int dir;
+        int bareL;
 
+        bareL = on_seq(a) && !moved.meta && !moved.shift
+            && (moved.ch == 'l' || moved.ch == 'L');
         dir = nav_dir(moved.ch);
-        if (dir != 0)
+        if (dir != 0 && !bareL)
             moved.kind = dir;
     }
     k = &moved;
@@ -4564,10 +4845,6 @@ static void dispatch(App *a, const KeyIn *k)
         goto_page(a, PAGE_HELP);
         return;
     }
-    if (!k->ctrl && !k->meta && ch == '~') {
-        goto_page(a, PAGE_WAV);
-        return;
-    }
     if (!(on_wav(a) && a->row == 3)) {
         page = channel_page(ch, shift || k->ctrl);
         if (page >= 0) {
@@ -4577,10 +4854,6 @@ static void dispatch(App *a, const KeyIn *k)
     }
     if (on_wav(a)) {
         wav_key(a, k);
-        return;
-    }
-    if ((ch == 'q' || ch == 'Q') && !k->ctrl && !k->meta) {
-        a->quit = 1;
         return;
     }
     if (ch == ' ' && k->shift && !k->ctrl && !k->meta) {
@@ -4598,6 +4871,8 @@ static void dispatch(App *a, const KeyIn *k)
                 nudge_knob(a, 0, -1);
             else {
                 a->knob--;
+                if (a->knob == 4)
+                    a->knob = 3;
                 if (a->knob < 0)
                     a->knob = knob_max(a);
             }
@@ -4606,6 +4881,8 @@ static void dispatch(App *a, const KeyIn *k)
                 nudge_knob(a, 0, 1);
             else {
                 a->knob++;
+                if (a->knob == 4)
+                    a->knob = 5;
                 if (a->knob > knob_max(a))
                     a->knob = 0;
             }
@@ -4614,6 +4891,9 @@ static void dispatch(App *a, const KeyIn *k)
                 nudge_knob(a, 1, 1);
         } else if (k->meta && k->kind != KEYIN_RETURN) {
             nudge_knob(a, 1, -1);
+        } else if (k->kind == KEYIN_RETURN && a->knob == 7) {
+            a->jamOn = a->jamOn ? 0 : 1;
+            hint(a, a->jamOn ? "Jam Sync on" : "Jam Sync off");
         } else {
             a->knob = -1;
         }
@@ -4749,9 +5029,18 @@ static void dispatch(App *a, const KeyIn *k)
             move_row(a, -10);
         else if (k->meta && on_seq(a))
             nudge_cell(a, 1);
-        else if (shift && !k->ctrl && !k->meta && on_seq(a))
-            insert_below(a);
-        else if (k->meta && on_env(a))
+        else if (shift && !k->ctrl && !k->meta
+                && (on_seq(a) || on_kit(a) || on_scene(a) || on_chain(a)))
+            move_row(a, -10);
+        else if (shift && !k->ctrl && !k->meta && on_lfo(a)) {
+            a->lfo -= 10;
+            if (a->lfo < 0)
+                a->lfo = 0;
+        } else if (shift && !k->ctrl && !k->meta && on_env(a)) {
+            a->env -= 10;
+            if (a->env < 0)
+                a->env = 0;
+        } else if (k->meta && on_env(a))
             cycle_env(a, 1);
         else if (k->meta && on_lfo(a))
             cycle_lfo(a, 1);
@@ -4803,7 +5092,18 @@ static void dispatch(App *a, const KeyIn *k)
             move_row(a, 10);
         else if (k->meta && k->kind != KEYIN_RETURN && on_seq(a))
             nudge_cell(a, -1);
-        else if (k->meta && k->kind != KEYIN_RETURN && on_env(a))
+        else if (shift && !k->ctrl && !k->meta && k->kind == KEYIN_DOWN
+                && (on_seq(a) || on_kit(a) || on_scene(a) || on_chain(a)))
+            move_row(a, 10);
+        else if (shift && !k->ctrl && !k->meta && k->kind == KEYIN_DOWN && on_lfo(a)) {
+            a->lfo += 10;
+            if (a->lfo >= MIA_LFOS)
+                a->lfo = MIA_LFOS - 1;
+        } else if (shift && !k->ctrl && !k->meta && k->kind == KEYIN_DOWN && on_env(a)) {
+            a->env += 10;
+            if (a->env >= MIA_ENVS)
+                a->env = MIA_ENVS - 1;
+        } else if (k->meta && k->kind != KEYIN_RETURN && on_env(a))
             cycle_env(a, -1);
         else if (k->meta && k->kind != KEYIN_RETURN && on_lfo(a))
             cycle_lfo(a, -1);
@@ -4866,12 +5166,7 @@ static void dispatch(App *a, const KeyIn *k)
     }
     if (k->kind == KEYIN_DELETE) {
         if (on_seq(a)) {
-            if (k->shift)
-                delete_step(a);
-            else if (a->visual)
-                clear_block(a);
-            else
-                clear_line(a);
+            delete_step(a);
             return;
         }
         if (on_mix(a)) {
@@ -4975,12 +5270,8 @@ static void dispatch(App *a, const KeyIn *k)
             type_digit(a, digit);
         return;
     }
-    if (!shift && !k->ctrl && !k->meta && ch == 'y') {
-        copy_line(a);
-        return;
-    }
-    if (shift && !k->ctrl && !k->meta && (ch == 'u' || ch == 'U')) {
-        paste_line(a);
+    if (!shift && !k->ctrl && !k->meta && ch == 'l' && on_seq(a)) {
+        toggle_loop(a);
         return;
     }
     if (!shift && !k->ctrl && !k->meta && ch == 'v') {
@@ -5002,10 +5293,6 @@ static void dispatch(App *a, const KeyIn *k)
         copy_cell(a);
         return;
     }
-    if (!shift && !k->ctrl && !k->meta && ch == 'p' && on_seq(a) && a->haveBlock) {
-        paste_block(a);
-        return;
-    }
     if (!shift && !k->ctrl && !k->meta && ch == 'g') {
         open_this_kit(a, 0);
         return;
@@ -5014,20 +5301,8 @@ static void dispatch(App *a, const KeyIn *k)
         goto_page(a, PAGE_CHAIN);
         return;
     }
-    if (shift && !k->ctrl && !k->meta && on_seq(a) && (ch == 'c' || ch == 'C') && !is_note_col(a->col)) {
-        copy_cell(a);
-        return;
-    }
-    if (shift && !k->ctrl && !k->meta && on_seq(a) && (ch == 'v' || ch == 'V')) {
-        paste_cell(a);
-        return;
-    }
-    if (shift && a->knob < 0 && on_seq(a) && is_note_col(a->col) && letter_class(ch) >= 0 && !k->ctrl && !k->meta) {
+    if (shift && a->knob < 0 && on_seq(a) && is_note_col(a->col) && piano_pc(ch) >= 0 && !k->ctrl && !k->meta) {
         type_letter(a, ch);
-        return;
-    }
-    if (shift && on_seq(a) && is_note_col(a->col) && (ch == 't' || ch == 'T') && !k->ctrl && !k->meta) {
-        put_note(a, MIA_NOTE_TIE);
         return;
     }
     if ((ch == 'h' || ch == 'H') && !shift && !k->ctrl && !k->meta) {
@@ -5101,10 +5376,6 @@ static void dispatch(App *a, const KeyIn *k)
         hint(a, "BPM. Track 1 wins a tie.");
         return;
     }
-    if ((ch == 'a' || ch == 'A') && (on_seq(a) || on_kit(a)) && !shift && !k->ctrl && !k->meta) {
-        cycle_inst(a);
-        return;
-    }
     if ((ch == 'o' || ch == 'O') && (on_seq(a) || on_kit(a)) && !shift && !k->ctrl && !k->meta) {
         picker_start(a, PICK_WAV);
         return;
@@ -5114,16 +5385,11 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if ((ch == 'r' || ch == 'R') && shift && !k->ctrl && !k->meta) {
-        commit_digits(a);
-        a->knob = -1;
-        if (on_lfo(a))
-            a->lfo = 0;
-        else if (on_env(a))
-            a->env = 0;
-        else
-            a->row = 0;
-        clamp_cursor(a);
-        reveal(a);
+        cursor_edge(a, 0);
+        return;
+    }
+    if ((ch == 'b' || ch == 'B') && shift && !k->ctrl && !k->meta) {
+        cursor_edge(a, 1);
         return;
     }
     if (ch == '[') {
@@ -5144,12 +5410,12 @@ static void dispatch(App *a, const KeyIn *k)
             cycle_div(a, 1);
         return;
     }
-    if (on_seq(a) && (ch == '-' || ch == '_')) {
+    if (on_seq(a) && ch == '-') {
         commit_digits(a);
         remove_row(a);
         return;
     }
-    if (on_seq(a) && (ch == '=' || ch == '+')) {
+    if (on_seq(a) && ch == '=') {
         commit_digits(a);
         add_row(a);
         return;
@@ -5194,7 +5460,7 @@ void app_key(App *app, const KeyIn *key)
     undoKey = key->kind == KEYIN_CHAR && (key->ch == 'u' || key->ch == 'U')
         && !key->shift && !key->ctrl && !key->meta && !app->playKeys;
     redoKey = key->kind == KEYIN_CHAR && (key->ch == 'r' || key->ch == 'R')
-        && !key->shift && !key->ctrl && !key->meta;
+        && !key->shift && !key->ctrl && !key->meta && !app->playKeys;
     if (undoKey) {
         hist_undo(app);
         pthread_mutex_unlock(&app->mu);
@@ -5760,6 +6026,10 @@ static const char *page_name(const App *a)
         return "SCENE";
     if (on_wav(a))
         return "WAV";
+    if (on_kit(a))
+        return "KIT";
+    if (on_chain(a))
+        return "CHAIN";
     if (a->page >= 0 && a->page < MIA_CHANNELS)
         return chName[a->page];
     return chName[0];
@@ -5797,6 +6067,11 @@ static void put_fit(Screen *s, int x, int y, const char *str, int max)
         put_at(s, x + i, y, str[i], 0);
 }
 
+static int side_page(const App *a)
+{
+    return on_seq(a) || on_scene(a) || on_chain(a) || on_kit(a);
+}
+
 static void draw_cross(App *a, Screen *s, int x, int y)
 {
     int up;
@@ -5816,6 +6091,64 @@ static void draw_cross(App *a, Screen *s, int x, int y)
     put_str(s, x, y + 1, line, hx, 7);
     snprintf(line, sizeof line, "      %-5s", map_name(down));
     put_str(s, x, y + 2, line, -1, 0);
+}
+
+/* The map's column, with octave, tempo, and the old jam readout under it. */
+static void draw_status(App *a, Screen *s, int x, int y, int height)
+{
+    char line[32];
+    int row;
+    int ms;
+    int neg;
+
+    if (height < 3)
+        return;
+    draw_cross(a, s, x, y);
+    if (!side_page(a) || height < 10)
+        return;
+    row = y + 4;
+    put_str(s, x, row, "oct", -1, 0);
+    snprintf(line, sizeof line, " %d ", a->keyOct);
+    put_str(s, x + 4, row, line, 0, 3);
+    if (a->playKeys && row < y + height)
+        put_str(s, x + 8, row, "piano", -1, 0);
+    row++;
+    if (row >= y + height)
+        return;
+    snprintf(line, sizeof line, "BPM %u", a->tempo / 100U);
+    put_str(s, x, row, line, a->knob == 1 ? 4 : -1, a->knob == 1 ? 3 : 0);
+    row++;
+    if (!a->jamOn)
+        snprintf(line, sizeof line, "jam OFF");
+    else if (a->sync)
+        snprintf(line, sizeof line, "jam SYNC");
+    else
+        snprintf(line, sizeof line, "jam LOCAL");
+    if (row < y + height)
+        put_str(s, x, row, line, a->knob == 7 ? 0 : -1, a->knob == 7 ? 9 : 0);
+    row++;
+    snprintf(line, sizeof line, "meter %u", a->meter);
+    if (row < y + height)
+        put_str(s, x, row, line, a->knob == 5 ? 6 : -1, a->knob == 5 ? 2 : 0);
+    row++;
+    ms = (int)(a->nudgeUs / 1000L);
+    neg = ms < 0;
+    if (neg)
+        ms = -ms;
+    snprintf(line, sizeof line, "nudge %s%d", neg ? "-" : "+", ms);
+    if (row < y + height)
+        put_str(s, x, row, line, a->knob == 6 ? 6 : -1, a->knob == 6 ? 6 : 0);
+    row++;
+    if (row < y + height)
+        put_str(s, x, row, a->running ? "RUN" : "STOP", -1, 0);
+    row += 2;
+    if (on_seq(a) && cm_slot(a->col) >= 0 && row + 4 < y + height) {
+        put_str(s, x, row++, "commands", -1, 0);
+        put_str(s, x, row++, "P probability", -1, 0);
+        put_str(s, x, row++, "S swing", -1, 0);
+        put_str(s, x, row++, "D slide", -1, 0);
+        put_str(s, x, row++, "B bpm", -1, 0);
+    }
 }
 
 static void put_str(Screen *s, int x, int y, const char *str, int hx, int hw)
@@ -5912,7 +6245,6 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
     play = -1;
     if (ch->editPat == ch->playPat) {
         unsigned long step;
-        unsigned long rel;
         int heard;
 
         heard = (int)ch->pat[ch->playPat].length;
@@ -5921,11 +6253,9 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
         if (heard > MIA_MAX_ROWS)
             heard = MIA_MAX_ROWS;
         step = mia_step_of(a->mb, ch->divIndex);
-        if (step >= ch->patOrigin)
-            rel = step - ch->patOrigin;
-        else
-            rel = step;
-        play = (int)(rel % (unsigned long)heard);
+        play = (int)mia_heard_row(ch, step);
+        if (play < 0 || play >= heard)
+            play = -1;
     }
     y = y0 + 2;
     shown = 0;
@@ -5938,7 +6268,33 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
 
         memset(line, ' ', 110);
         line[110] = 0;
-        snprintf(cell, sizeof cell, "%3d %c", r, (play == r) ? '>' : ' ');
+        {
+            int mark;
+            int lo;
+            int hi;
+
+            mark = ' ';
+            if (ch->loopOn && ch->loopPat == ch->editPat) {
+                lo = (int)ch->loopLo;
+                hi = (int)ch->loopHi;
+                if (lo > hi) {
+                    int t;
+
+                    t = lo;
+                    lo = hi;
+                    hi = t;
+                }
+                if (r == lo && r == hi)
+                    mark = '*';
+                else if (r == lo)
+                    mark = '{';
+                else if (r == hi)
+                    mark = '}';
+                else if (r > lo && r < hi)
+                    mark = '|';
+            }
+            snprintf(cell, sizeof cell, "%3d%c%c", r, mark, (play == r) ? '>' : ' ');
+        }
         memcpy(line, cell, 5);
         hx = -1;
         hw = 0;
@@ -6234,117 +6590,125 @@ static int help_count(void)
 static const char *help_line(int i)
 {
     static const char *lines[] = {
-        "1 to 8          that track, from any page. No shift.",
-        "i up   k down   j left   l right. Option edits. Arrows do the same.",
-        "ctrl-i k j l    walk the page map. Tracks are one row. A kit is above each.",
-        "                Mix, jam, scene, chain, help, and wav sit below the tracks.",
-        "ctrl-1 to 8     tracks. ctrl-9 scene. ctrl-0 chain.",
-        "shift-1 through 4 open that track's kit. 5 mix, 6 jam, 7 help.",
-        "shift-8 scene, shift-9 chain, shift-0 track 1. On a number, shift-digits still type.",
-        "ctrl-shift-1 help. 2 through 5 open the kit. 6 mix, 7 jam, 8 scene, 9 chain, 0 track 1.",
-        "w LFOs   e envelopes   g the instrument. All three are on the kit. n chain.",
-        "` help. ~ the wav page. Return writes the file.",
-        "ctrl-O open a project. a cycles the sound. o loads a sample. ctrl-S saves. q quits.",
+        "1 to 8          that track, from any page.",
+        "i up   k down   j left. The right arrow moves right.",
+        "Arrows move too. Shift-up and shift-down move 10 rows.",
+        "shift-r         cursor to the top. shift-b to the bottom.",
+        "l               set a loop on the highlighted rows, or this row.",
+        "                Press l again to clear it. { starts, } ends, | is inside.",
+        "v               highlight lines, like vim. Escape leaves the highlight.",
+        "ctrl-j k l      walk the page map. ctrl-i does too, except on a pattern.",
+        "                On a pattern, ctrl-i inserts a line. g opens the kit.",
+        "                Kits are the top row. Tracks are the middle row.",
+        "                Scene, chain, help, and wav sit under tracks 1 to 4.",
+        "ctrl-1 to 8     those tracks. ctrl-9 scene. ctrl-0 chain.",
+        "w LFOs   e envelopes   g the kit. n the chain.",
+        "` help. ctrl-e opens wav export. Return on that page writes the file.",
+        "ctrl-O open a project. ctrl-S saves. ctrl-Q quits.",
+        "o               load a sample. In that list, a plays the highlighted file.",
         "",
-        "Shift types a note and a number. Option changes a value.",
-        "option-i       raise the value by 1. Option-k lowers it by 1. A note moves one semitone.",
-        "option-j       minus 10, or one octave on a note",
-        "option-l       plus 10, or one octave on a note",
+        "Shift types a note and a number.",
+        "shift-k         lower the value by 1. shift-l raises it by 1.",
+        "shift-u         down an octave, or 100 Hz, or 10.",
+        "shift-i         up an octave, or 100 Hz, or 10.",
+        "                On a note, shift-u is that jump, so A# has no key yet.",
+        "_ and +        keyboard octave down and up. The white box shows it.",
+        "shift-a s d f g h j    white keys. C D E F G A B.",
+        "shift-w e t y          black keys. C# D# F# G#.",
+        "                A new note uses the keyboard octave.",
+        "shift-digits    type a number. On a note, they set that note's octave.",
+        "option-i k      still change a value by 1. option-j l by 10, or an octave.",
         "                On SU and DU, option-j and option-l are 50 ms.",
-        "ctrl-option-i  up 10 steps, on a pattern. ctrl-option-k is down 10.",
+        "",
+        "p               piano mode. Again turns it off. It does not write the pattern.",
+        "                a s d f g h j white keys. w e t y u black keys.",
+        "                z and x change the octave. Letters and digits do nothing else.",
+        "",
+        "ctrl-c ctrl-v   copy and paste a line. A highlight copies those lines.",
+        "ctrl-shift-c    copy the value under the cursor.",
+        "ctrl-shift-v    paste that value.",
+        "ctrl-i          insert a blank line under the cursor, on a pattern.",
+        "delete          remove the line under the cursor. The rows below move up.",
+        "option-c        clear this pattern to 8 empty steps.",
+        "option-n        new project. It does not ask to save.",
+        "c               copy the highlighted lines, or this line, into the block.",
+        "u undo. r redo. One hundred edits are kept.",
+        "",
         "return          down one row. On scenes, launch the scene.",
         "tab             next track. Shift-tab goes back. On the LFO page, next LFO.",
         "[ ]             division. On LFO and envelope, changes the column.",
-        "- =             remove or add a row",
-        "0  9            previous and next pattern, on a track. While running, it waits for the loop.",
+        "- =             remove or add a row. _ and + are the keyboard octave.",
+        "0  9            previous and next pattern. While running, it waits for the loop.",
+        "ctrl-option-i   up 10 steps. ctrl-option-k is down 10.",
         "",
-        "shift-A to G    the note. Shift-T is a tie. The waveform does not restart.",
-        "shift-digits    the number. Octave on a note. Hz, command, LFO, envelope, mixer, instrument, scene.",
-        "delete          clear every value on this step",
-        "shift-delete    remove the step. The rows below move up.",
-        "shift-i         insert a blank step below this one",
-        "h               hold. On SU there is no fade. On DU the key stays down.",
-        "p               keys play this kit. Again turns it off.",
-        "                a s d f g h j white keys. w e t y u black keys. The note lands on the cursor.",
-        "shift-p         probability on a command column. 100 always plays. 0 never plays.",
-        "s               swing. Option-l is later, option-j is earlier.",
-        "d               slide. Glide note, volume, pan, and P4 into the next step.",
-        "b               BPM on a command column. Track 1 wins if several fire together.",
-        "                A BPM command still counts if the note is muted or skipped.",
-        "                20 to 255. The tempo knob still goes to 400.00.",
+        "shift-p         probability. s swing. d slide. b a BPM command.",
+        "                The right panel lists these while the cursor is on C1 C2 or C3.",
         "f               low pass, high pass, or off. Shift-digits set the cutoff.",
+        "h               hold. On SU there is no fade. On DU the key stays down.",
         "m               mute new notes. The sounding note keeps playing.",
-        "z               notes or Hz, on this track",
-        "a  o  x         cycle the sound, load a wav, clear the wav",
-        "c  v            copy and paste the cell under the cursor",
-        "y  shift-u      copy and paste the whole line",
-        "u  r            undo and redo. One hundred edits are kept.",
-        ", .  < >        master volume by 1, or by 16",
-        "; '  : \"        slide by 10 ms, or by 1 ms",
+        "z               notes or Hz, when piano mode is off.",
+        "x               clear the sample, when piano mode is off.",
+        "o               open the sample list, on a track or a kit.",
+        "",
+        ", .  < >        master volume by 1, or by 16.",
+        "; '  : \"        slide by 10 ms, or by 1 ms.",
         "space           pause, or continue from the marked step. The marker stays.",
         "ctrl-space      play from the cursor. If it is running, jump there.",
         "shift-space     play from the first step. If it is running, jump there.",
-        "shift-r         cursor to the top",
         "",
-        "C1 C2 C3 are the command columns. CM means command.",
-        "One step can hold probability, swing, and BPM together.",
+        "Up from the first row reaches volume, tempo, slide, and scene.",
+        "Keep going for meter, nudge, and jam sync. Return on jam turns it on.",
+        "The right panel shows the octave, BPM, jam, meter, nudge, and transport.",
+        "It is there on a track, a scene, a chain, and a kit. The terminal needs 120 columns.",
+        "While Jam Sync says SYNC, it owns tempo, meter, and start.",
+        "A BPM command does not move the tempo while that clock is in charge.",
+        "",
+        "C1 C2 C3 are the command columns.",
+        "One step can hold probability, swing, slide, and BPM together.",
         "The letter lands on the command under the cursor, else the first empty one, else C1.",
-        "The same command twice uses the first column.",
+        "Probability 100 always plays. 0 never plays. Swing: option-l is later.",
+        "Slide glides note, volume, pan, and P4 into the next step.",
+        "BPM is 20 to 255. Track 1 wins if several fire together.",
+        "A BPM command still counts if the note is muted or skipped.",
         "",
-        "Each track has 16 patterns. The title shows the one you are editing.",
+        "Each track has 16 patterns. The title at the top is the one you are editing.",
         "While it runs, the next pattern starts at row 0 when this loop ends.",
+        "A loop you set with l repeats those rows and does not advance the queue.",
         "While it is stopped, the pattern changes now.",
         "The playhead stays on that step when you pause. Space continues there.",
         "",
         "ctrl-9 scene. 16 rows, one pattern number per track.",
-        "j and l move. Option-k and option-i change by 1. Option-j and option-l by 4.",
+        "j and l move. shift-k and shift-l change by 1. shift-u and shift-i by 10.",
         "Return queues that scene. Each track still waits for its own loop.",
         "A fresh song puts pattern N on every track of scene N.",
-        "On a pattern, the scene knob is the current scene. Option-arrows or a number change it.",
         "",
-        "g is kits. A kit holds a sound, tune, voices, ADSR, and a sample.",
-        "A pattern's kit knob, 0 off or 1 to 16, uses that kit instead of the track instrument.",
+        "g is the kit. It holds a sound, tune, voices, ADSR, and a sample.",
         "n is the chain. Each line plays a pattern for some loops, then the next line.",
         "Times 0 ends the list and it returns to line 1.",
         "",
-        "NT N2 N3 are the note and two chord notes. Voices on the instrument page is how many can ring.",
-        "Attack, decay, sustain, and release are on that page too. All times 0 keeps the step envelope.",
-        "v highlights lines. c copies them and moves past the block. p pastes when lines are copied.",
-        "Escape leaves the highlight. Delete clears those lines.",
-        "Shift-c copies one cell when you are not on a note. Shift-v pastes one cell.",
+        "NT N2 N3 are the note and two chord notes.",
+        "Attack, decay, sustain, and release are on the kit. All times 0 keeps the step envelope.",
+        "Escape leaves a highlight. Delete removes those lines.",
         "",
-        "ctrl-shift-2 is every instrument, one page. The track number is highlighted when you arrive.",
-        "Option-i j k l change the highlighted field. On the track field, that picks another instrument.",
+        "Option-i j k l still edit the field under the cursor.",
         "1 to 8 still leaves for that track.",
-        "Tune is semitones, -48 to 48. Pan is the same pan as the mixer.",
+        "Tune is semitones, -48 to 48.",
         "Filter is off, low pass, or high pass, plus a cutoff. The step FL column wins when it is on.",
         "Mute group 0 is off. Groups 1 to 8 share a polyphony, default 1, at most 8.",
         "A new note in the group cuts the oldest other voices until the count fits.",
-        "Polyphony is stored once for the group. Edit it from any member.",
         "Side chain: off, master, or slave, plus a group and a duck.",
         "While a master note is held, slaves in that group duck by their own depth.",
         "255 is silence. 0 does not duck.",
         "",
-        "Up from the first row highlights volume, tempo, and slide.",
-        "Left and right pick one. Option-arrows change it. Down returns.",
-        "",
-        "w has 14 LFOs. Depth 0 is off.",
-        "e has 8 envelopes. Attack rises, sustain is the fade after the key.",
+        "w has the kit LFOs. Depth 0 is off.",
+        "e has the kit envelopes. Attack rises, sustain is the fade after the key.",
         "Depth 0 is off. Onto is pitch, volume, pan, p4, or cutoff.",
-        "Onto a channel: pitch, volume, pan, p4, attack, sustain, duration.",
-        "Onto lfo, then the LFO number and depth, rate, or shape.",
         "Rate is milliseconds, or bars. Also 1/8, 1/16, 1/32, and 1/64.",
-        "Option-up and option-down change a millisecond rate by 1.",
-        "Option-left and option-right change it by 50.",
-        "On LFO and envelope, the track number also needs option. Plain 1-8 leaves.",
-        "",
-        "j is Jam Sync. Return turns it on. It starts off.",
-        "While the line says SYNC, Jam Sync owns tempo, meter, and start.",
-        "A BPM command does not move the tempo while that clock is in charge.",
-        "k is the mixer. A fader and a pan for each channel.",
+        "shift-k and shift-l change a value by 1. shift-u and shift-i change it by 10.",
+        "On LFO and envelope, the track number also needs shift or option. Plain 1-8 leaves.",
         "",
         "noise           P4 0 is 2 s. 255 is 1 ms. G9 holds one sample.",
-        "pan             0 is the left ear, 128 is both, 255 is the right ear",
+        "pan             0 is the left ear, 128 is both, 255 is the right ear.",
         "wav exports the current scene. Scene, loops, and tail are the settings.",
         "Loops is how many times the longest pattern plays. Tail is the release, in seconds.",
         "The last row is the file name. Return writes 16-bit stereo at 44100 Hz.",
@@ -6734,7 +7098,7 @@ void app_draw(App *app, Screen *screen)
         draw_seq(app, screen, y0, height);
 
     if (screen->cols >= 120 && y0 + 3 < yDesc)
-        draw_cross(app, screen, screen->cols - 22, y0);
+        draw_status(app, screen, screen->cols - 22, y0, yDesc - y0);
 
     if (yDesc > 1) {
         if (on_env(app))
@@ -6757,6 +7121,8 @@ void app_draw(App *app, Screen *screen)
                 "scene %d  %d loops  tail %ds  return writes %s",
                 app->wavScene + 1, app->wavLoops, app->wavTail,
                 app->wavName[0] ? app->wavName : "scene.wav");
+        else if (on_seq(app))
+            line[0] = 0;
         else
             describe(app, line, (int)sizeof line);
         put_fit(screen, 0, yDesc, line, screen->cols >= 120 ? screen->cols : screen->cols - 22);
@@ -6779,13 +7145,13 @@ void app_draw(App *app, Screen *screen)
         else if (app->pick.on)
             snprintf(line, sizeof line, "esc cancels   return opens   backspace leaves the folder");
         else if (on_wav(app))
-            snprintf(line, sizeof line, "ijkl moves  option edits  return writes  ` help");
+            snprintf(line, sizeof line, "ijkl moves  shift-kl edits  return writes  ctrl-e export");
         else
-            snprintf(line, sizeof line, "ijkl move  option-ik edits  option-jl 10  ` help  ~ wav");
+            snprintf(line, sizeof line, "ikj move  l loop  shift-kl 1  shift-ui big  ` help  ctrl-e wav");
         put_fit(screen, 0, yKeys, line, screen->cols >= 120 ? screen->cols : screen->cols - 22);
     }
     if (screen->cols < 120 && screen->cols >= 64 && yDesc > 1)
-        draw_cross(app, screen, screen->cols - 22, yDesc);
+        draw_status(app, screen, screen->cols - 22, yDesc, screen->rows - yDesc);
 }
 
 void app_audio_fill(App *app, short *interleaved, int frames)
@@ -6854,6 +7220,7 @@ App *app_new(void)
     jam_reanchor(&a->clock, 0, app_now());
     a->digits = -1;
     a->knob = -1;
+    a->keyOct = 4;
     a->wavLoops = 1;
     a->wavTail = 6;
     snprintf(a->wavName, sizeof a->wavName, "scene.wav");
@@ -6875,6 +7242,7 @@ void app_free(App *app)
         free((void *)app->song.ch[i].sample);
     for (i = 0; i < MIA_KITS; i++)
         free((void *)app->song.kit[i].sample);
+    free(app->hearPcm);
     free(app->noise);
     pthread_mutex_destroy(&app->mu);
     free(app);
