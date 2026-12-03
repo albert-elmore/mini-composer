@@ -32,10 +32,12 @@
 #define PAGE_KIT 15
 #define PAGE_CHAIN 16
 #define PAGE_WAV 17
+#define PAGE_SET 18
 
 #define PICK_OPEN 0
 #define PICK_SAVE 1
 #define PICK_WAV 2
+#define PICK_DIR 3
 #define PICK_MAX 400
 
 #define ICOL 13
@@ -49,9 +51,27 @@
 #define COL_FL 12
 #define INS_N 15
 #define KNOB_N 4
-#define KIT_LFO0 15
+#define KIT_ROOT 16
+#define KIT_LOOP0 17
+#define KIT_LOOP1 18
+#define KIT_FADE 19
+#define KIT_SHAPE 20
+#define KIT_CHO 21
+#define KIT_DELAY 22
+#define KIT_DEPTH 23
+#define KIT_SPEED 24
+#define KIT_MIX 25
+#define KIT_FB 26
+#define KIT_WIDTH 27
+#define KIT_DLY 28
+#define KIT_DLY_MS 29
+#define KIT_DLY_FB 30
+#define KIT_DLY_MIX 31
+#define KIT_LFO0 32
 #define KIT_ENV0 (KIT_LFO0 + MIA_KIT_LFOS)
 #define KIT_ROWS (KIT_ENV0 + MIA_KIT_ENVS)
+/* The boxes start here, after a full kit LFO line. "pitch" used to be cut to "pitc". */
+#define KIT_LIST_W 48
 
 static const int kW[ICOL] = {6, 6, 6, 4, 4, 4, 5, 5, 5, 5, 5, 5, 8};
 static const int kAt[ICOL] = {0, 8, 16, 24, 30, 36, 42, 49, 56, 63, 70, 77, 84};
@@ -115,10 +135,22 @@ struct App {
     int kit;
     int kitRow;
     int kitCol;
+    int wtOn;
+    int wtRow;
+    int wtSel;
+    int wtTop;
+    int wtField;
+    char wtFind[24];
     int wavScene;              /* 0..15, the scene a wav export writes */
     int wavLoops;              /* how many times the longest pattern plays */
     int wavTail;               /* seconds of release after the patterns stop */
+    char wavDir[PATH_MAX];     /* folder the export writes into */
     char wavName[48];
+    char projDir[PATH_MAX];    /* folder of the last opened or saved project */
+    char projName[256];
+    int wavPct;                /* 0..100 while a wav is writing, else -1 */
+    void (*paint)(void *);
+    void *paintArg;
     int haveLfo;
     MiaLfo lfoCopy;
     int env;
@@ -129,6 +161,9 @@ struct App {
     unsigned long long hintUntil;
     int quit;
     int playKeys;
+    int field;                  /* entering a value on the sequencer cell */
+    int followPlay;             /* cursor stays on the playhead */
+    int backPage;               /* page under help or settings */
     int keyOct;                 /* octave of the keyboard, shown in the side panel */
     short *hearPcm;
     unsigned long hearFrames;
@@ -182,6 +217,11 @@ static int on_jam(const App *a)
 static int on_help(const App *a)
 {
     return a->page == PAGE_HELP;
+}
+
+static int on_set(const App *a)
+{
+    return a->page == PAGE_SET;
 }
 
 static int on_ins(const App *a)
@@ -367,7 +407,13 @@ static void clamp_lfo(MiaLfo *lfo)
 static int env_dest_ok(int dest)
 {
     return dest == MIA_DEST_PITCH || dest == MIA_DEST_VOL || dest == MIA_DEST_PAN
-        || dest == MIA_DEST_P4 || dest == MIA_DEST_CUT;
+        || dest == MIA_DEST_P4 || dest == MIA_DEST_CUT
+        || dest == MIA_DEST_LFO || dest == MIA_DEST_LFO_RATE;
+}
+
+static int env_aims_lfo(int dest)
+{
+    return dest == MIA_DEST_LFO || dest == MIA_DEST_LFO_RATE;
 }
 
 static void clamp_env(MiaEnv *env)
@@ -378,12 +424,10 @@ static void clamp_env(MiaEnv *env)
         env->dest = MIA_DEST_VOL;
     if (env->atkMs > 4000)
         env->atkMs = 4000;
-    if (env->susMs != MIA_GATE_HOLD) {
-        if (env->susMs < 1)
-            env->susMs = 1;
-        if (env->susMs > 4000)
-            env->susMs = 4000;
-    }
+    if (env->decMs > 4000)
+        env->decMs = 4000;
+    if (env->relMs > 30000)
+        env->relMs = 30000;
 }
 
 static void clamp_cursor(App *a)
@@ -449,14 +493,14 @@ static void clamp_cursor(App *a)
             a->kit = 0;
         if (a->kit >= MIA_KITS)
             a->kit = MIA_KITS - 1;
-        if (a->kitRow < 0)
-            a->kitRow = 0;
+        if (a->kitRow < -1)
+            a->kitRow = -1;
         if (a->kitRow >= KIT_ROWS)
             a->kitRow = KIT_ROWS - 1;
         if (a->kitCol < 0)
             a->kitCol = 0;
-        if (a->kitCol > 4)
-            a->kitCol = 4;
+        if (a->kitCol > 6)
+            a->kitCol = 6;
         return;
     }
     if (on_chain(a)) {
@@ -484,8 +528,8 @@ static void clamp_cursor(App *a)
     if (on_wav(a)) {
         if (a->row < 0)
             a->row = 0;
-        if (a->row > 3)
-            a->row = 3;
+        if (a->row > 4)
+            a->row = 4;
         a->col = 0;
         return;
     }
@@ -504,6 +548,8 @@ static void clamp_cursor(App *a)
 
 static void reveal(App *a)
 {
+    if (a->followPlay && a->running && on_seq(a) && !a->field && a->knob < 0)
+        return;
     if (a->visible < 1)
         a->visible = 1;
     if (a->row < a->top)
@@ -566,18 +612,22 @@ static void set_gate_ms(App *a, int ms)
     if (p == NULL)
         return;
     max = gate_max(a);
-    if (ms < 1)
-        ms = 1;
+    if (ms <= 0) {
+        *p = 0;
+        return;
+    }
     if (ms > max)
         ms = max;
     *p = (unsigned short)ms;
 }
 
 static void commit_digits(App *a);
+static int side_page(const App *a);
 static void launch_scene_at(App *a, int s);
 static int place_cmd(App *a, int kind, int arg, int keep);
 static void put_str(Screen *s, int x, int y, const char *str, int hx, int hw);
 static int piano_pc(int ch);
+static MiaChannel *kit_channel(App *a);
 
 static void move_col(App *a, int d)
 {
@@ -592,25 +642,671 @@ static void move_col(App *a, int d)
     maxCol = col_max(a);
     a->col += d;
     if (a->col > maxCol)
-        a->col = 0;
-    if (a->col < 0)
         a->col = maxCol;
+    if (a->col < 0)
+        a->col = 0;
     if (on_seq(a))
         a->ch = a->page;
     clamp_cursor(a);
+}
+
+/* Side panel, top to bottom: octave, sound, vol, BPM, slide, scene, jam, meter, nudge. */
+static const int kSide[9] = {9, 8, 0, 1, 2, 3, 7, 5, 6};
+
+static int kit_fx(int row)
+{
+    return row >= KIT_CHO && row <= KIT_DLY_MIX;
+}
+
+/* Wav loop points and the table shape live in their own box, not the main list. */
+static int kit_machine(int row)
+{
+    return row == KIT_ROOT || row == KIT_LOOP0 || row == KIT_LOOP1
+        || row == KIT_FADE || row == KIT_SHAPE;
+}
+
+static int kit_inst(const App *a)
+{
+    if (a->kit < 0 || a->kit >= MIA_KITS)
+        return MIA_SINE;
+    return (int)a->song.kit[a->kit].instrument;
+}
+
+static int machine_len(int inst)
+{
+    if (inst == MIA_WAV)
+        return 4;
+    if (inst == MIA_TABLE)
+        return 1;
+    return 0;
+}
+
+static int machine_from_index(int inst, int index)
+{
+    static const int wav[4] = {KIT_ROOT, KIT_LOOP0, KIT_LOOP1, KIT_FADE};
+
+    if (inst == MIA_WAV) {
+        if (index < 0 || index > 3)
+            return -1;
+        return wav[index];
+    }
+    if (inst == MIA_TABLE && index == 0)
+        return KIT_SHAPE;
+    return -1;
+}
+
+static int machine_index(int inst, int row)
+{
+    int i;
+    int n;
+
+    n = machine_len(inst);
+    for (i = 0; i < n; i++) {
+        if (machine_from_index(inst, i) == row)
+            return i;
+    }
+    return -1;
+}
+
+/* Lines in the machine box, including its borders. A wav box also names the sample. */
+static int machine_box_lines(int inst)
+{
+    if (inst == MIA_WAV)
+        return 7;
+    if (inst == MIA_TABLE)
+        return 3;
+    return 0;
+}
+
+/* The machine box is beside the list. A wav box spends one line on the sample name. */
+static int machine_slot(int inst, int row)
+{
+    int i;
+
+    i = machine_index(inst, row);
+    if (i < 0)
+        return -1;
+    if (inst == MIA_WAV)
+        return 2 + i;
+    return 1 + i;
+}
+
+static int row_at_machine_slot(int inst, int slot)
+{
+    int base;
+    int i;
+
+    base = (inst == MIA_WAV) ? 2 : 1;
+    i = slot - base;
+    if (i < 0 || i >= machine_len(inst))
+        return -1;
+    return machine_from_index(inst, i);
+}
+
+/* Content line of a left-list row. Effects and machine rows are drawn beside it.
+   A blank line sits in front of the first LFO and the first envelope. */
+static int kit_left_slot(int row)
+{
+    int r;
+    int y;
+
+    if (row < 0 || kit_fx(row) || kit_machine(row))
+        return -1;
+    y = 0;
+    for (r = 0; r < row; r++) {
+        if (kit_fx(r) || kit_machine(r))
+            continue;
+        if (r == KIT_LFO0 || r == KIT_ENV0)
+            y++;
+        y++;
+    }
+    return y;
+}
+
+/* Chorus is stacked on delay, to the right of the machine box, from the same top line.
+   A blank line sits between the two boxes. */
+static int kit_fx_slot(int inst, int row)
+{
+    (void)inst;
+    if (row >= KIT_CHO && row <= KIT_WIDTH)
+        return 1 + (row - KIT_CHO);
+    if (row >= KIT_DLY && row <= KIT_DLY_MIX)
+        return 11 + (row - KIT_DLY);
+    return -1;
+}
+
+static int kit_fx_at_slot(int inst, int slot)
+{
+    (void)inst;
+    if (slot >= 1 && slot <= 7)
+        return KIT_CHO + (slot - 1);
+    if (slot >= 11 && slot <= 14)
+        return KIT_DLY + (slot - 11);
+    return -1;
+}
+
+static int kit_left_at_slot(int slot)
+{
+    int r;
+    int y;
+
+    if (slot < 0)
+        return -1;
+    y = 0;
+    for (r = 0; r < KIT_ROWS; r++) {
+        if (kit_fx(r) || kit_machine(r))
+            continue;
+        if (r == KIT_LFO0 || r == KIT_ENV0) {
+            if (y == slot)
+                return -1;
+            y++;
+        }
+        if (y == slot)
+            return r;
+        y++;
+    }
+    return -1;
+}
+
+/* Status fields start two lines below the kit list and one line below the first pattern row. */
+static int status_for_slot(int slot)
+{
+    int vis;
+
+    vis = slot - 2;
+    if (vis < 0 || vis > 8)
+        return -1;
+    return kSide[vis];
+}
+
+static int at_right_edge(const App *a)
+{
+    int slot;
+    int fx;
+
+    if (a->field || !side_page(a) || a->knob >= 0)
+        return 0;
+    if (on_kit(a)) {
+        int mach;
+
+        if (kit_machine(a->kitRow)) {
+            int mslot;
+
+            mslot = machine_slot(kit_inst(a), a->kitRow);
+            if (kit_fx_at_slot(kit_inst(a), mslot) >= 0)
+                return 0;
+            return status_for_slot(mslot) >= 0;
+        }
+        if (kit_fx(a->kitRow))
+            return status_for_slot(kit_fx_slot(kit_inst(a), a->kitRow)) >= 0;
+        slot = kit_left_slot(a->kitRow);
+        fx = kit_fx_at_slot(kit_inst(a), slot);
+        if (fx >= 0 && a->kitCol <= 0)
+            return 0;
+        mach = row_at_machine_slot(kit_inst(a), slot);
+        if (mach >= 0 && (a->kitRow < KIT_LFO0 || a->kitCol >= 6))
+            return 0;
+        if (a->kitRow >= KIT_LFO0 && a->kitCol < 6)
+            return 0;
+        return status_for_slot(slot) >= 0;
+    }
+    if (on_seq(a) || on_scene(a) || on_chain(a))
+        return a->col >= col_max(a);
+    return 0;
+}
+
+static void enter_side(App *a)
+{
+    int vis;
+
+    commit_digits(a);
+    if (on_seq(a))
+        vis = a->row - a->top - 1;
+    else if (on_kit(a)) {
+        int slot;
+
+        if (kit_fx(a->kitRow))
+            slot = kit_fx_slot(kit_inst(a), a->kitRow);
+        else if (kit_machine(a->kitRow))
+            slot = machine_slot(kit_inst(a), a->kitRow);
+        else
+            slot = kit_left_slot(a->kitRow);
+        vis = slot - 2;
+    } else
+        vis = a->row;
+    if (vis < 0)
+        vis = 0;
+    if (vis > 8)
+        vis = 8;
+    a->knob = kSide[vis];
 }
 
 static void move_row(App *a, int d)
 {
     commit_digits(a);
     if (on_kit(a)) {
-        a->kitRow += d;
+        int n;
+        int step;
+        int inst;
+
+        inst = kit_inst(a);
+        step = d < 0 ? -1 : 1;
+        if (kit_machine(a->kitRow)) {
+            int i;
+            int nxt;
+
+            i = machine_index(inst, a->kitRow);
+            if (i < 0) {
+                a->kitRow = 0;
+                return;
+            }
+            i += d;
+            if (i < 0)
+                return;
+            if (i >= machine_len(inst))
+                return;
+            nxt = machine_from_index(inst, i);
+            if (nxt >= 0)
+                a->kitRow = nxt;
+            return;
+        }
+        if (kit_fx(a->kitRow)) {
+            int i;
+
+            if (a->kitRow <= KIT_WIDTH)
+                i = a->kitRow - KIT_CHO;
+            else
+                i = 7 + (a->kitRow - KIT_DLY);
+            i += d;
+            if (i < 0)
+                return;
+            if (i > 10)
+                i = 10;
+            if (i <= 6)
+                a->kitRow = KIT_CHO + i;
+            else
+                a->kitRow = KIT_DLY + (i - 7);
+            return;
+        }
+        n = a->kitRow + d;
+        while (kit_fx(n) || kit_machine(n))
+            n += step;
+        a->kitRow = n;
         clamp_cursor(a);
         return;
     }
     a->row += d;
     clamp_cursor(a);
     reveal(a);
+}
+
+static int unit_of(int byte)
+{
+    if (byte <= 0)
+        return 0;
+    if (byte >= 255)
+        return 100;
+    return (byte * 100 + 127) / 255;
+}
+
+static int byte_of_unit(int hundredths)
+{
+    if (hundredths <= 0)
+        return 0;
+    if (hundredths >= 100)
+        return 255;
+    return (hundredths * 255 + 50) / 100;
+}
+
+static void unit_text(char *dst, int dstLen, int hundredths)
+{
+    if (hundredths < 0)
+        hundredths = 0;
+    if (hundredths > 100)
+        hundredths = 100;
+    snprintf(dst, (size_t)dstLen, "%d.%02d", hundredths / 100, hundredths % 100);
+}
+
+static void apply_knob_digits(App *a)
+{
+    int v;
+
+    v = a->digits;
+    if (v < 0)
+        return;
+    if (a->knob == 0) {
+        if (v > 100)
+            v = 100;
+        a->song.master = (unsigned char)byte_of_unit(v);
+    } else if (a->knob == 1) {
+        if (!(a->jamOn && a->extClock)) {
+            if (v < 20)
+                v = 20;
+            if (v > 400)
+                v = 400;
+            jam_set_tempo(&a->clock, (unsigned int)v * 100U, app_now());
+            a->song.tempo = (unsigned short)a->clock.tempo_x100;
+        }
+    } else if (a->knob == 2) {
+        if (v > 2000)
+            v = 2000;
+        a->song.slideMs = (unsigned short)v;
+    } else if (a->knob == 3) {
+        if (v < 1)
+            v = 1;
+        if (v > MIA_SCENES)
+            v = MIA_SCENES;
+        launch_scene_at(a, v - 1);
+    } else if (a->knob == 5) {
+        if (v < 2)
+            v = 2;
+        if (v > 8)
+            v = 8;
+        if (!(a->jamOn && a->extClock))
+            jam_set_meter(&a->clock, (unsigned int)v);
+    }
+}
+
+/* Channel pan is stored 0..255, 128 in the middle. The screen shows -255..255. */
+static int pan_signed(int stored)
+{
+    if (stored < 0)
+        stored = 0;
+    if (stored > 255)
+        stored = 255;
+    if (stored <= 128)
+        return (stored - 128) * 255 / 128;
+    return (stored - 128) * 255 / 127;
+}
+
+static int pan_stored(int shown)
+{
+    if (shown < -255)
+        shown = -255;
+    if (shown > 255)
+        shown = 255;
+    if (shown <= 0)
+        return 128 + shown * 128 / 255;
+    return 128 + shown * 127 / 255;
+}
+
+static void mix_pan_text(char *dst, int n, int stored)
+{
+    int v;
+
+    v = pan_signed(stored);
+    if (v <= -255)
+        snprintf(dst, (size_t)n, "L");
+    else if (v >= 255)
+        snprintf(dst, (size_t)n, "R");
+    else if (v == 0)
+        snprintf(dst, (size_t)n, "0");
+    else
+        snprintf(dst, (size_t)n, "%+d", v);
+}
+
+static void mix_pan_typing(char *dst, int n, int digits, int stored)
+{
+    int show;
+
+    show = digits;
+    if (pan_signed(stored) < 0)
+        show = -show;
+    if (show <= -255)
+        snprintf(dst, (size_t)n, "L");
+    else if (show >= 255)
+        snprintf(dst, (size_t)n, "R");
+    else if (show == 0)
+        snprintf(dst, (size_t)n, "0");
+    else
+        snprintf(dst, (size_t)n, "%+d", show);
+}
+
+static void set_mix_pan(unsigned char *p, int shown)
+{
+    int b;
+
+    b = pan_stored(shown);
+    if (b < 0)
+        b = 0;
+    if (b > 255)
+        b = 255;
+    *p = (unsigned char)b;
+}
+
+static void nudge_mix_pan(unsigned char *p, int delta)
+{
+    int b;
+
+    b = (int)(*p) + delta;
+    if (b < 0)
+        b = 0;
+    if (b > 255)
+        b = 255;
+    *p = (unsigned char)b;
+}
+
+static void apply_kit_digits(App *a)
+{
+    MiaKit *kit;
+    MiaChannel *ch;
+    int v;
+    int row;
+
+    if (a->kit < 0 || a->kit >= MIA_KITS)
+        a->kit = 0;
+    kit = &a->song.kit[a->kit];
+    kit->used = 1;
+    ch = kit_channel(a);
+    v = a->digits;
+    row = a->kitRow;
+    if (row < 0) {
+        if (v < 1)
+            v = 1;
+        if (v > MIA_KITS)
+            v = MIA_KITS;
+        a->kit = v - 1;
+        return;
+    }
+    if (row == 1) {
+        if (v > 100)
+            v = 100;
+        ch->mixVol = (unsigned char)byte_of_unit(v);
+    } else if (row == 2) {
+        if (kit->tune < 0)
+            v = -v;
+        if (v < -48)
+            v = -48;
+        if (v > 48)
+            v = 48;
+        kit->tune = (signed char)v;
+    } else if (row == 3) {
+        int shown;
+
+        shown = v;
+        if (pan_signed((int)ch->mixPan) < 0)
+            shown = -shown;
+        set_mix_pan(&ch->mixPan, shown);
+    } else if (row == 5) {
+        if (v < 0)
+            v = 0;
+        if (v > 22050)
+            v = 22050;
+        kit->cut = (unsigned short)v;
+        ch->instCut = kit->cut;
+        if (kit->filt == 0)
+            kit->filt = 1;
+        ch->instFilt = kit->filt;
+    } else if (row == 6) {
+        if (v > 8)
+            v = 8;
+        ch->muteGroup = (unsigned char)v;
+    } else if (row == 7) {
+        int g;
+
+        g = (int)ch->muteGroup;
+        if (g >= 1 && g <= 8) {
+            if (v < 1)
+                v = 1;
+            if (v > MIA_POLY)
+                v = MIA_POLY;
+            a->song.groupPoly[g - 1] = (unsigned char)v;
+        }
+    } else if (row == 9) {
+        if (v > 8)
+            v = 8;
+        ch->scGroup = (unsigned char)v;
+    } else if (row == 10) {
+        if (v > 255)
+            v = 255;
+        ch->scDepth = (unsigned char)v;
+    } else if (row == 11) {
+        if (v < 1)
+            v = 1;
+        if (v > MIA_POLY)
+            v = MIA_POLY;
+        kit->voices = (unsigned char)v;
+    } else if (row == 12) {
+        if (v > 4000)
+            v = 4000;
+        kit->adsrA = (unsigned short)v;
+    } else if (row == 13) {
+        if (v > 4000)
+            v = 4000;
+        kit->adsrD = (unsigned short)v;
+    } else if (row == 14) {
+        if (v > 255)
+            v = 255;
+        kit->adsrS = (unsigned char)v;
+    } else if (row == 15) {
+        if (v > MIA_REL_MAX_MS)
+            v = MIA_REL_MAX_MS;
+        kit->adsrR = (unsigned short)v;
+    } else if (row == KIT_ROOT) {
+        if (v < 1)
+            v = 1;
+        if (v > 127)
+            v = 127;
+        kit->wavRoot = (unsigned char)v;
+    } else if (row == KIT_LOOP0 || row == KIT_LOOP1) {
+        if (v < 0)
+            v = 0;
+        if (v > 10000)
+            v = 10000;
+        if (row == KIT_LOOP0)
+            kit->wavLoopLo = (unsigned short)v;
+        else
+            kit->wavLoopHi = (unsigned short)v;
+    } else if (row == KIT_FADE) {
+        if (v < 0)
+            v = 0;
+        if (v > 1000)
+            v = 1000;
+        kit->wavFade = (unsigned short)v;
+    } else if (row == KIT_CHO)
+        kit->choOn = v ? 1 : 0;
+    else if (row == KIT_DLY)
+        kit->dlyOn = v ? 1 : 0;
+    else if (row == KIT_DLY_MS) {
+        if (v < 2)
+            v = 2;
+        if (v > 1000)
+            v = 1000;
+        kit->dlyMs = (unsigned short)v;
+    } else if (row == KIT_DLY_FB) {
+        if (v < 0)
+            v = 0;
+        if (v > 255)
+            v = 255;
+        kit->dlyFb = (unsigned char)v;
+    } else if (row == KIT_DLY_MIX) {
+        if (v < 0)
+            v = 0;
+        if (v > 255)
+            v = 255;
+        kit->dlyMix = (unsigned char)v;
+    } else if (row == KIT_SHAPE) {
+        if (v < 0)
+            v = 0;
+        if (mia_wt_count() > 0 && v >= mia_wt_count())
+            v = mia_wt_count() - 1;
+        kit->wtIndex = (unsigned short)v;
+    } else if (row >= KIT_DELAY && row <= KIT_WIDTH) {
+        unsigned char *p;
+
+        if (v < 0)
+            v = 0;
+        if (v > 255)
+            v = 255;
+        p = &kit->choDelay;
+        if (row == KIT_DEPTH)
+            p = &kit->choDepth;
+        else if (row == KIT_SPEED)
+            p = &kit->choSpeed;
+        else if (row == KIT_MIX)
+            p = &kit->choMix;
+        else if (row == KIT_FB)
+            p = &kit->choFb;
+        else if (row == KIT_WIDTH)
+            p = &kit->choWidth;
+        *p = (unsigned char)v;
+    } else if (row >= KIT_LFO0 && row < KIT_ENV0) {
+        MiaLfo *lfo;
+
+        lfo = &kit->lfo[row - KIT_LFO0];
+        if (a->kitCol == 2) {
+            if (lfo->mode == MIA_LFO_MS) {
+                if (v < 10)
+                    v = 10;
+                if (v > 10000)
+                    v = 10000;
+                lfo->ms = (unsigned short)v;
+            } else {
+                if (v < 1)
+                    v = 1;
+                if (v > 16)
+                    v = 16;
+                lfo->barsQ = (unsigned short)(v * 64);
+            }
+        } else if (a->kitCol == 3) {
+            if (v > 255)
+                v = 255;
+            lfo->depth = (unsigned char)v;
+        }
+    } else if (row >= KIT_ENV0 && row < KIT_ROWS) {
+        MiaEnv *env;
+        int ei;
+
+        ei = row - KIT_ENV0;
+        env = &kit->env[ei];
+        if (a->kitCol == 1) {
+            if (v > 255)
+                v = 255;
+            env->depth = (unsigned char)v;
+        } else if (a->kitCol == 2) {
+            if (v > 4000)
+                v = 4000;
+            env->atkMs = (unsigned short)v;
+        } else if (a->kitCol == 3) {
+            if (v > 4000)
+                v = 4000;
+            env->decMs = (unsigned short)v;
+        } else if (a->kitCol == 4) {
+            if (v > 255)
+                v = 255;
+            env->susLvl = (unsigned char)v;
+        } else if (a->kitCol == 5) {
+            if (v > 30000)
+                v = 30000;
+            env->relMs = (unsigned short)v;
+        } else if (a->kitCol >= 6 && env_aims_lfo(env->dest)) {
+            if (v < 1)
+                v = 1;
+            if (v > MIA_KIT_LFOS)
+                v = MIA_KIT_LFOS;
+            kit->envLfo[ei] = (unsigned char)(v - 1);
+        }
+    }
 }
 
 static void commit_digits(App *a)
@@ -621,6 +1317,12 @@ static void commit_digits(App *a)
 
     if (a->digits < 0)
         return;
+    if (a->knob >= 0) {
+        apply_knob_digits(a);
+        a->digits = -1;
+        a->digitN = 0;
+        return;
+    }
     if (on_ins(a)) {
         MiaChannel *ch;
         int v;
@@ -637,14 +1339,17 @@ static void commit_digits(App *a)
                 v = 48;
             ch->tune = (signed char)v;
         } else if (a->col == 2) {
-            if (v > 255)
-                v = 255;
-            ch->mixPan = (unsigned char)v;
+            int shown;
+
+            shown = v;
+            if (pan_signed((int)ch->mixPan) < 0)
+                shown = -shown;
+            set_mix_pan(&ch->mixPan, shown);
         } else if (a->col == 4) {
-            if (v < 20)
-                v = 20;
-            if (v > 20000)
-                v = 20000;
+            if (v < 0)
+                v = 0;
+            if (v > 22050)
+                v = 22050;
             ch->instCut = (unsigned short)v;
             if (ch->instFilt == 0)
                 ch->instFilt = 1;
@@ -697,45 +1402,7 @@ static void commit_digits(App *a)
         return;
     }
     if (on_kit(a)) {
-        MiaKit *kit;
-        int v;
-
-        if (a->kit < 0 || a->kit >= MIA_KITS)
-            a->kit = 0;
-        kit = &a->song.kit[a->kit];
-        kit->used = 1;
-        v = a->digits;
-        if (a->col == 1) {
-            if (kit->tune < 0)
-                v = -v;
-            if (v < -48)
-                v = -48;
-            if (v > 48)
-                v = 48;
-            kit->tune = (signed char)v;
-        } else if (a->col == 2) {
-            if (v < 1)
-                v = 1;
-            if (v > MIA_POLY)
-                v = MIA_POLY;
-            kit->voices = (unsigned char)v;
-        } else if (a->col == 3) {
-            if (v > 4000)
-                v = 4000;
-            kit->adsrA = (unsigned short)v;
-        } else if (a->col == 4) {
-            if (v > 4000)
-                v = 4000;
-            kit->adsrD = (unsigned short)v;
-        } else if (a->col == 5) {
-            if (v > 255)
-                v = 255;
-            kit->adsrS = (unsigned char)v;
-        } else if (a->col == 6) {
-            if (v > MIA_REL_MAX_MS)
-                v = MIA_REL_MAX_MS;
-            kit->adsrR = (unsigned short)v;
-        }
+        apply_kit_digits(a);
         a->digits = -1;
         a->digitN = 0;
         return;
@@ -796,9 +1463,14 @@ static void commit_digits(App *a)
             a->row = 0;
         if (a->row >= MIA_CHANNELS)
             a->row = MIA_CHANNELS - 1;
-        if (a->col == 1)
-            a->song.ch[a->row].mixPan = (unsigned char)v;
-        else
+        if (a->col == 1) {
+            int shown;
+
+            shown = v;
+            if (pan_signed((int)a->song.ch[a->row].mixPan) < 0)
+                shown = -shown;
+            set_mix_pan(&a->song.ch[a->row].mixPan, shown);
+        } else
             a->song.ch[a->row].mixVol = (unsigned char)v;
         a->digits = -1;
         a->digitN = 0;
@@ -854,11 +1526,9 @@ static void commit_digits(App *a)
                 a->digits = 4000;
             env->atkMs = (unsigned short)a->digits;
         } else if (a->col == 2) {
-            if (a->digits < 1)
-                a->digits = 1;
-            if (a->digits > 4000)
-                a->digits = 4000;
-            env->susMs = (unsigned short)a->digits;
+            if (a->digits > 30000)
+                a->digits = 30000;
+            env->relMs = (unsigned short)a->digits;
         } else if (a->col == 3) {
             if (a->digits > 255)
                 a->digits = 255;
@@ -869,10 +1539,10 @@ static void commit_digits(App *a)
         int hz;
 
         hz = a->digits;
-        if (hz < 20)
-            hz = 20;
-        if (hz > 20000)
-            hz = 20000;
+        if (hz < 0)
+            hz = 0;
+        if (hz > 22050)
+            hz = 22050;
         if (a->row >= 0 && a->row < edit_of(a)->length) {
             st = &edit_of(a)->step[a->row];
             st->cut = (unsigned short)hz;
@@ -894,7 +1564,7 @@ static void commit_digits(App *a)
             if (st->note == MIA_NOTE_REST || st->note == MIA_NOTE_TIE) {
                 st->note = 69;
                 if (st->amp == 0)
-                    st->amp = 255;
+                    st->amp = 128;
                 if (st->pan == 0)
                     st->pan = 128;
                 if (st->dur == 0)
@@ -987,7 +1657,7 @@ static void put_note(App *a, unsigned char n)
     if (!fresh)
         return;
     if (s->amp == 0)
-        s->amp = 255;
+        s->amp = 128;
     if (s->pan == 0)
         s->pan = 128;
     if (s->dur == 0)
@@ -1119,7 +1789,7 @@ static void type_digit(App *a, int d)
     else if (on_ins(a) && (a->col == 5 || a->col == 6 || a->col == 8))
         cap = 8;
     else if (on_ins(a) && a->col == 4)
-        cap = 20000;
+        cap = 22050;
     else if (on_ins(a) && (a->col == 11 || a->col == 12))
         cap = 4000;
     else if (on_ins(a) && a->col == 14)
@@ -1134,15 +1804,17 @@ static void type_digit(App *a, int d)
         cap = MIA_LFOS;
     if (on_env(a) && a->col == 3)
         cap = 255;
-    else if (on_env(a) && (a->col == 1 || a->col == 2))
+    else if (on_env(a) && a->col == 1)
         cap = 4000;
+    else if (on_env(a) && a->col == 2)
+        cap = 30000;
     if (on_mix(a))
         cap = 255;
     else if (on_seq(a) && a->col == 0 && a->song.ch[a->ch].hzMode
             && a->song.ch[a->ch].instrument != MIA_NOISE)
         cap = 20000;
     else if (on_seq(a) && a->col == COL_FL)
-        cap = 20000;
+        cap = 22050;
     else if (on_seq(a) && (a->col == COL_SU || a->col == COL_DU))
         cap = (a->col == COL_SU) ? MIA_SUS_MAX_MS : MIA_DUR_MAX_MS;
     else if (on_seq(a) && cm_slot(a->col) >= 0) {
@@ -1159,6 +1831,60 @@ static void type_digit(App *a, int d)
     else if (on_seq(a) && (is_note_col(a->col) || a->col == COL_VL
             || a->col == COL_PN || a->col == COL_P4))
         cap = 255;
+    if (a->knob >= 0) {
+        if (a->knob == 0)
+            cap = 100;
+        else if (a->knob == 1)
+            cap = 400;
+        else if (a->knob == 2)
+            cap = 2000;
+        else if (a->knob == 3)
+            cap = MIA_SCENES;
+        else if (a->knob == 5)
+            cap = 8;
+        else
+            cap = 255;
+    } else if (on_kit(a)) {
+        int row;
+
+        row = a->kitRow;
+        if (row < 0)
+            cap = MIA_KITS;
+        else if (row == 1)
+            cap = 100;
+        else if (row == 2)
+            cap = 64;
+        else if (row == 3)
+            cap = 255;
+        else if (row == 5)
+            cap = 22050;
+        else if (row == 6 || row == 7 || row == 9)
+            cap = 8;
+        else if (row == 12 || row == 13)
+            cap = 4000;
+        else if (row == 15)
+            cap = MIA_REL_MAX_MS;
+        else if (row == KIT_ROOT)
+            cap = 127;
+        else if (row == KIT_LOOP0 || row == KIT_LOOP1)
+            cap = 10000;
+        else if (row == KIT_FADE)
+            cap = 1000;
+        else if (row == KIT_CHO || row == KIT_DLY)
+            cap = 1;
+        else if (row == KIT_DLY_MS)
+            cap = 1000;
+        else if (row == KIT_SHAPE)
+            cap = mia_wt_count() > 0 ? mia_wt_count() - 1 : 0;
+        else if (row >= KIT_LFO0 && row < KIT_ENV0 && a->kitCol == 2)
+            cap = 10000;
+        else if (row >= KIT_ENV0 && (a->kitCol == 2 || a->kitCol == 3))
+            cap = 4000;
+        else if (row >= KIT_ENV0 && a->kitCol == 5)
+            cap = 30000;
+        else
+            cap = 255;
+    }
     if (n > cap || a->digitN >= 5) {
         a->digits = d;
         a->digitN = 1;
@@ -1166,6 +1892,8 @@ static void type_digit(App *a, int d)
     }
     a->digits = n;
     a->digitN++;
+    if (a->field)
+        return;
     if (on_scene(a) && a->digitN >= 2) {
         commit_digits(a);
     } else if (on_ins(a) && (a->col == 5 || a->col == 6 || a->col == 8)) {
@@ -1224,12 +1952,12 @@ static void nudge_gate(App *a, int delta)
         *p = (unsigned short)ms;
         return;
     }
-    ms = (int)(*p);
-    if (ms < 1)
-        ms = 1;
+    ms = (*p == 0) ? 0 : (int)(*p);
     ms += delta;
-    if (ms < 1)
-        ms = 1;
+    if (ms <= 0) {
+        *p = 0;
+        return;
+    }
     if (ms > max)
         ms = max;
     *p = (unsigned short)ms;
@@ -1243,27 +1971,19 @@ static void nudge_filter(App *a, int delta)
     if (a->row < 0 || a->row >= edit_of(a)->length)
         return;
     st = &edit_of(a)->step[a->row];
-    if (st->filt == 0) {
+    if (st->filt == 0)
         st->filt = 1;
-        if (st->cut < 20)
-            st->cut = 1000;
-    }
     hz = (int)st->cut;
-    if (hz < 20)
-        hz = 1000;
     if (delta == 1 || delta == -1)
         hz += delta * 10;
     else if (delta > 0)
-        hz *= 2;
-    else {
+        hz = (hz < 1) ? 20 : hz * 2;
+    else
         hz /= 2;
-        if (hz < 20)
-            hz = 20;
-    }
-    if (hz < 20)
-        hz = 20;
-    if (hz > 20000)
-        hz = 20000;
+    if (hz < 0)
+        hz = 0;
+    if (hz > 22050)
+        hz = 22050;
     st->cut = (unsigned short)hz;
 }
 
@@ -1369,7 +2089,7 @@ static void nudge_cell(App *a, int delta)
         st->hz = (unsigned short)hz;
         if (wasRest) {
             if (st->amp == 0)
-                st->amp = 255;
+                st->amp = 128;
             if (st->pan == 0)
                 st->pan = 128;
             if (st->dur == 0)
@@ -1623,17 +2343,12 @@ static void cycle_env(App *a, int delta)
             v = 4000;
         env->atkMs = (unsigned short)v;
     } else if (a->col == 2) {
-        if (env->susMs == MIA_GATE_HOLD) {
-            if (d < 0)
-                env->susMs = 4000;
-            return;
-        }
-        v = (int)env->susMs + ((step >= 10) ? d * 50 : d);
-        if (v < 1)
-            v = 1;
-        if (v > 4000)
-            v = 4000;
-        env->susMs = (unsigned short)v;
+        v = (int)env->relMs + ((step >= 10) ? d * 50 : d);
+        if (v < 0)
+            v = 0;
+        if (v > 30000)
+            v = 30000;
+        env->relMs = (unsigned short)v;
     } else if (a->col == 3) {
         v = (int)env->depth + ((step >= 10) ? d * 10 : d);
         if (v < 0)
@@ -1654,8 +2369,6 @@ static void cycle_filter(App *a)
         return;
     st = &edit_of(a)->step[a->row];
     st->filt = (unsigned char)((st->filt + 1) % 3);
-    if (st->filt != 0 && st->cut < 20)
-        st->cut = 1000;
     a->col = COL_FL;
     a->knob = -1;
     if (st->filt == 1)
@@ -1694,13 +2407,13 @@ static void clear_cell(App *a)
         if (a->col == 1)
             env->atkMs = 0;
         else if (a->col == 2)
-            env->susMs = 1;
+            env->relMs = 0;
         else if (a->col == 3)
             env->depth = 0;
         return;
     }
     if (on_seq(a) && (a->col == COL_SU || a->col == COL_DU)) {
-        set_gate_ms(a, 1);
+        set_gate_ms(a, 0);
         return;
     }
     p = field_ptr(a);
@@ -1715,12 +2428,6 @@ static void hold_cell(App *a)
 {
     unsigned short *p;
 
-    if (on_env(a) && a->col == 2) {
-        a->digits = -1;
-        a->digitN = 0;
-        cur_env(a)->susMs = MIA_GATE_HOLD;
-        return;
-    }
     if (!on_seq(a) || (a->col != COL_SU && a->col != COL_DU))
         return;
     a->digits = -1;
@@ -1962,6 +2669,52 @@ static void toggle_mute(App *a)
     hint(a, a->song.ch[ch].mute ? "Triggers muted" : "Triggers on");
 }
 
+static int step_inst(int v, int dir)
+{
+    if (dir > 0)
+        v++;
+    else
+        v--;
+    if (v < 0)
+        v = MIA_INST_COUNT - 1;
+    if (v >= MIA_INST_COUNT)
+        v = 0;
+    return v;
+}
+
+static void cycle_instrument(App *a, int dir)
+{
+    MiaKit *kit;
+    MiaChannel *ch;
+    int i;
+    int v;
+
+    i = a->ch;
+    if (on_kit(a) && a->kit >= 0 && a->kit < MIA_CHANNELS)
+        i = a->kit;
+    if (i < 0 || i >= MIA_CHANNELS)
+        i = 0;
+    ch = &a->song.ch[i];
+    kit = &a->song.kit[i];
+    v = kit->used ? (int)kit->instrument : (int)ch->instrument;
+    v = step_inst(v, dir);
+    kit->used = 1;
+    kit->instrument = (unsigned char)v;
+    ch->instrument = (unsigned char)v;
+    hint(a, mia_inst_name(v));
+}
+
+static void toggle_solo(App *a)
+{
+    MiaChannel *ch;
+
+    if (a->ch < 0 || a->ch >= MIA_CHANNELS)
+        return;
+    ch = &a->song.ch[a->ch];
+    ch->solo = ch->solo ? 0 : 1;
+    hint(a, ch->solo ? "Solo" : "Solo off");
+}
+
 static void add_row(App *a)
 {
     int n;
@@ -2006,21 +2759,21 @@ static void cycle_inst(App *a)
         return;
     kit = &a->song.kit[i];
     kit->used = 1;
-    kit->instrument = (unsigned char)((kit->instrument + 1) & 3);
+    kit->instrument = (unsigned char)step_inst((int)kit->instrument, 1);
     if (i < MIA_CHANNELS)
         a->song.ch[i].instrument = kit->instrument;
 }
 
-static void nudge_master(App *a, int delta)
+static void nudge_master(App *a, int hundredths)
 {
-    int v;
+    int u;
 
-    v = (int)a->song.master + delta;
-    if (v < 0)
-        v = 0;
-    if (v > 255)
-        v = 255;
-    a->song.master = (unsigned char)v;
+    u = unit_of((int)a->song.master) + hundredths;
+    if (u < 0)
+        u = 0;
+    if (u > 100)
+        u = 100;
+    a->song.master = (unsigned char)byte_of_unit(u);
 }
 
 static void nudge_slide(App *a, int delta)
@@ -2093,6 +2846,24 @@ static void nudge_kit_knob(App *a, int delta)
 static void nudge_meter(App *a, int delta);
 static void nudge_ms(App *a, int deltaMs);
 
+static int side_step(int knob, int dir)
+{
+    int i;
+
+    for (i = 0; i < 9; i++) {
+        if (kSide[i] == knob)
+            break;
+    }
+    if (i > 8)
+        i = 0;
+    i += dir < 0 ? -1 : 1;
+    if (i < 0)
+        i = 0;
+    if (i > 8)
+        i = 8;
+    return kSide[i];
+}
+
 static void nudge_knob(App *a, int small, int delta)
 {
     int step;
@@ -2103,17 +2874,28 @@ static void nudge_knob(App *a, int small, int delta)
     else if (a->knob == 2)
         nudge_slide(a, step);
     else if (a->knob == 3)
-        nudge_scene_knob(a, delta);
+        nudge_scene_knob(a, step);
     else if (a->knob == 4)
         nudge_kit_knob(a, delta);
     else if (a->knob == 5)
-        nudge_meter(a, delta);
+        nudge_meter(a, step);
     else if (a->knob == 6)
         nudge_ms(a, small ? delta : delta * 10);
     else if (a->knob == 7) {
         a->jamOn = a->jamOn ? 0 : 1;
         hint(a, a->jamOn ? "Jam Sync on" : "Jam Sync off");
-    } else
+    }     else if (a->knob == 8)
+        cycle_instrument(a, delta);
+    else if (a->knob == 9) {
+        a->keyOct += delta > 0 ? 1 : -1;
+        if (a->keyOct < 0)
+            a->keyOct = 0;
+        if (a->keyOct > 8)
+            a->keyOct = 8;
+        hint(a, "Octave");
+    } else if (a->knob == 0)
+        nudge_master(a, small ? delta : delta * 5);
+    else
         nudge_master(a, step);
 }
 
@@ -2161,12 +2943,7 @@ static void nudge_mix(App *a, int delta)
     if (a->row >= MIA_CHANNELS)
         a->row = MIA_CHANNELS - 1;
     if (a->col == 1) {
-        v = (int)a->song.ch[a->row].mixPan + delta;
-        if (v < 0)
-            v = 0;
-        if (v > 255)
-            v = 255;
-        a->song.ch[a->row].mixPan = (unsigned char)v;
+        nudge_mix_pan(&a->song.ch[a->row].mixPan, delta);
         return;
     }
     v = (int)a->song.ch[a->row].mixVol + delta;
@@ -2318,7 +3095,7 @@ static long wav_play_frames(const App *a)
     return frames;
 }
 
-static void wav_path(const App *a, char *dst, int dstLen)
+static void wav_file_name(const App *a, char *dst, int dstLen)
 {
     const char *s;
     int n;
@@ -2343,6 +3120,23 @@ static void wav_path(const App *a, char *dst, int dstLen)
     }
 }
 
+static int join_path(char *dst, int dstLen, const char *dir, const char *name);
+
+static void wav_path(const App *a, char *dst, int dstLen)
+{
+    char name[64];
+    const char *dir;
+
+    wav_file_name(a, name, (int)sizeof name);
+    dir = a->wavDir;
+    if (dir[0] == 0 || strcmp(dir, ".") == 0) {
+        snprintf(dst, (size_t)dstLen, "%s", name);
+        return;
+    }
+    if (join_path(dst, dstLen, dir, name) != 0)
+        snprintf(dst, (size_t)dstLen, "%s", name);
+}
+
 static void put_le16(unsigned char *p, unsigned v)
 {
     p[0] = (unsigned char)v;
@@ -2357,6 +3151,8 @@ static void put_le32(unsigned char *p, unsigned long v)
     p[3] = (unsigned char)(v >> 24);
 }
 
+static void wav_show(App *a, int pct);
+
 static void export_wav(App *a)
 {
     MiaSong *copy;
@@ -2366,7 +3162,7 @@ static void export_wav(App *a)
     short *chunk;
     unsigned char hdr[44];
     unsigned char *bytes;
-    char path[64];
+    char path[PATH_MAX];
     char msg[96];
     long play;
     long tail;
@@ -2458,6 +3254,8 @@ static void export_wav(App *a)
     dataBytes = 0;
     total = play + tail;
     left = play;
+    a->wavPct = -1;
+    wav_show(a, 0);
     while (left > 0 || tail > 0) {
         int n;
         int i;
@@ -2484,6 +3282,7 @@ static void export_wav(App *a)
             free(chunk);
             free(eng);
             free(copy);
+            a->wavPct = -1;
             hint(a, "Could not write that file");
             return;
         }
@@ -2492,6 +3291,14 @@ static void export_wav(App *a)
             left -= n;
         else
             tail -= n;
+        if (total > 0) {
+            int pct;
+
+            pct = (int)(((total - left - tail) * 100L) / total);
+            if (pct > 99)
+                pct = 99;
+            wav_show(a, pct);
+        }
     }
     put_le32(hdr + 4, dataBytes + 36UL);
     put_le32(hdr + 40, dataBytes);
@@ -2502,8 +3309,28 @@ static void export_wav(App *a)
     free(chunk);
     free(eng);
     free(copy);
+    a->wavPct = -1;
     snprintf(msg, sizeof msg, "Wrote %s, %ld s", path, (total + 22050L) / 44100L);
     hint(a, msg);
+    if (a->paint != 0)
+        a->paint(a->paintArg);
+}
+
+static void wav_show(App *a, int pct)
+{
+    char msg[32];
+
+    if (pct < 0)
+        pct = 0;
+    if (pct > 99)
+        pct = 99;
+    if (pct == a->wavPct)
+        return;
+    a->wavPct = pct;
+    snprintf(msg, sizeof msg, "Writing %d%%", pct);
+    hint(a, msg);
+    if (a->paint != 0)
+        a->paint(a->paintArg);
 }
 
 static void wav_nudge(App *a, int delta)
@@ -2536,13 +3363,22 @@ static void wav_type_digit(App *a, int d)
     int n;
     int cap;
 
-    if (a->row == 3) {
+    if (a->row == 3 || a->row == 4) {
+        char *text;
+        size_t cap;
         size_t nlen;
 
-        nlen = strlen(a->wavName);
-        if (nlen + 1 < sizeof a->wavName) {
-            a->wavName[nlen] = (char)('0' + d);
-            a->wavName[nlen + 1] = 0;
+        if (a->row == 3) {
+            text = a->wavDir;
+            cap = sizeof a->wavDir;
+        } else {
+            text = a->wavName;
+            cap = sizeof a->wavName;
+        }
+        nlen = strlen(text);
+        if (nlen + 1 < cap) {
+            text[nlen] = (char)('0' + d);
+            text[nlen + 1] = 0;
         }
         return;
     }
@@ -2579,34 +3415,66 @@ static int wav_name_char(int ch)
     return 0;
 }
 
+static int wav_dir_char(int ch)
+{
+    if (wav_name_char(ch))
+        return 1;
+    if (ch == '/' || ch == ' ' || ch == '~')
+        return 1;
+    return 0;
+}
+
+static void wav_append(char *text, size_t cap, int ch)
+{
+    size_t n;
+
+    n = strlen(text);
+    if (n + 1 < cap) {
+        text[n] = (char)ch;
+        text[n + 1] = 0;
+    }
+}
+
+static void wav_backspace(char *text)
+{
+    size_t n;
+
+    n = strlen(text);
+    if (n > 0)
+        text[n - 1] = 0;
+}
+
+static void picker_start(App *a, int mode);
+
 static void wav_key(App *a, const KeyIn *k)
 {
     int ch;
     int step;
 
     ch = (k->kind == KEYIN_CHAR) ? k->ch : -1;
-    if (k->kind == KEYIN_UP) {
-        if (k->meta)
-            wav_nudge(a, 1);
-        else if (a->row > 0) {
-            a->digits = -1;
-            a->digitN = 0;
-            a->row--;
-        }
+    if (k->kind == KEYIN_ESCAPE && a->field) {
+        a->digits = -1;
+        a->digitN = 0;
+        a->field = 0;
         return;
     }
-    if (k->kind == KEYIN_DOWN) {
-        if (k->meta)
-            wav_nudge(a, -1);
-        else if (a->row < 3) {
-            a->digits = -1;
-            a->digitN = 0;
-            a->row++;
+    if (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN) {
+        step = (k->kind == KEYIN_UP) ? 1 : -1;
+        if (a->field || k->meta) {
+            wav_nudge(a, step);
+            return;
         }
+        a->digits = -1;
+        a->digitN = 0;
+        a->row += (k->kind == KEYIN_DOWN) ? 1 : -1;
+        if (a->row < 0)
+            a->row = 0;
+        if (a->row > 4)
+            a->row = 4;
         return;
     }
     if (k->kind == KEYIN_LEFT || k->kind == KEYIN_RIGHT) {
-        if (!k->meta)
+        if (!a->field && !k->meta)
             return;
         step = (k->kind == KEYIN_RIGHT) ? 10 : -10;
         if (a->row == 0)
@@ -2615,39 +3483,55 @@ static void wav_key(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_RETURN) {
-        export_wav(a);
+        if (a->row == 3) {
+            a->digits = -1;
+            a->digitN = 0;
+            a->field = 0;
+            picker_start(a, PICK_DIR);
+            return;
+        }
+        if (a->field) {
+            a->digits = -1;
+            a->digitN = 0;
+            a->field = 0;
+            hint(a, "Locked");
+        } else {
+            a->field = 1;
+            hint(a, "Editing");
+        }
         return;
     }
-    if (k->kind == KEYIN_DELETE && a->row == 3) {
-        size_t n;
-
-        n = strlen(a->wavName);
-        if (n > 0)
-            a->wavName[n - 1] = 0;
+    if ((ch == 'o' || ch == 'O') && !k->shift && !k->ctrl && !k->meta && !a->field
+            && a->row != 4) {
+        picker_start(a, PICK_DIR);
         return;
     }
+    if (k->kind == KEYIN_DELETE && a->row == 4) {
+        wav_backspace(a->wavName);
+        return;
+    }
+    if (a->row == 3)
+        return;
     if (ch >= '0' && ch <= '9' && !k->ctrl && !k->meta) {
         wav_type_digit(a, ch - '0');
         return;
     }
-    if (a->row == 3 && wav_name_char(ch) && !k->ctrl && !k->meta) {
-        size_t n;
-
-        n = strlen(a->wavName);
-        if (n + 1 < sizeof a->wavName) {
-            a->wavName[n] = (char)ch;
-            a->wavName[n + 1] = 0;
-        }
-    }
+    if (a->row == 4 && wav_name_char(ch) && !k->ctrl && !k->meta)
+        wav_append(a->wavName, sizeof a->wavName, ch);
 }
 
 static void goto_page(App *a, int page)
 {
     if (page < 0 || page == a->page)
         return;
+    if (page == PAGE_HELP || page == PAGE_SET) {
+        if (a->page != PAGE_HELP && a->page != PAGE_SET)
+            a->backPage = a->page;
+    }
     commit_digits(a);
     a->page = page;
     a->knob = -1;
+    a->field = 0;
     a->digits = -1;
     a->digitN = 0;
     if (page >= 0 && page < MIA_CHANNELS)
@@ -2813,12 +3697,21 @@ static void picker_start(App *a, int mode)
     memset(&a->pick, 0, sizeof a->pick);
     a->pick.on = 1;
     a->pick.mode = mode;
-    if (getcwd(a->pick.dir, sizeof a->pick.dir) == NULL)
+    if (mode == PICK_DIR && a->wavDir[0] != 0)
+        snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->wavDir);
+    else if ((mode == PICK_SAVE || mode == PICK_OPEN) && a->projDir[0] != 0)
+        snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->projDir);
+    else if (getcwd(a->pick.dir, sizeof a->pick.dir) == NULL)
         snprintf(a->pick.dir, sizeof a->pick.dir, ".");
     if (mode == PICK_SAVE) {
-        snprintf(a->pick.text, sizeof a->pick.text, "MIA SEQ");
+        if (a->projName[0] != 0)
+            snprintf(a->pick.text, sizeof a->pick.text, "%s", a->projName);
+        else
+            snprintf(a->pick.text, sizeof a->pick.text, "MIA SEQ");
         a->pick.focusName = 1;
     }
+    if (mode == PICK_DIR)
+        a->pick.focusName = 1;
     picker_reload(a);
 }
 
@@ -2843,6 +3736,66 @@ static void enter_listed(App *a, const char *name)
     picker_reload(a);
 }
 
+static void split_path(const char *path, char *dir, int dirLen, char *name, int nameLen)
+{
+    const char *slash;
+
+    if (dirLen < 1 || nameLen < 1)
+        return;
+    dir[0] = 0;
+    name[0] = 0;
+    if (path == 0 || path[0] == 0)
+        return;
+    slash = strrchr(path, '/');
+    if (slash == NULL) {
+        if (getcwd(dir, (size_t)dirLen) == NULL)
+            snprintf(dir, (size_t)dirLen, ".");
+        snprintf(name, (size_t)nameLen, "%s", path);
+        return;
+    }
+    if (slash == path)
+        snprintf(dir, (size_t)dirLen, "/");
+    else {
+        int n;
+
+        n = (int)(slash - path);
+        if (n >= dirLen)
+            n = dirLen - 1;
+        memcpy(dir, path, (size_t)n);
+        dir[n] = 0;
+    }
+    snprintf(name, (size_t)nameLen, "%s", slash + 1);
+}
+
+static void remember_project(App *a, const char *path)
+{
+    split_path(path, a->projDir, (int)sizeof a->projDir, a->projName, (int)sizeof a->projName);
+}
+
+static void paths_to_song(App *a)
+{
+    snprintf(a->song.exportDir, sizeof a->song.exportDir, "%s", a->wavDir);
+    snprintf(a->song.exportName, sizeof a->song.exportName, "%s", a->wavName);
+    snprintf(a->song.projectDir, sizeof a->song.projectDir, "%s", a->projDir);
+    snprintf(a->song.projectName, sizeof a->song.projectName, "%s", a->projName);
+}
+
+static void paths_from_song(App *a)
+{
+    if (a->song.exportDir[0] != 0)
+        snprintf(a->wavDir, sizeof a->wavDir, "%s", a->song.exportDir);
+    else if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
+        snprintf(a->wavDir, sizeof a->wavDir, ".");
+    if (a->song.exportName[0] != 0)
+        snprintf(a->wavName, sizeof a->wavName, "%s", a->song.exportName);
+    else
+        snprintf(a->wavName, sizeof a->wavName, "scene.wav");
+    if (a->song.projectDir[0] != 0)
+        snprintf(a->projDir, sizeof a->projDir, "%s", a->song.projectDir);
+    if (a->song.projectName[0] != 0)
+        snprintf(a->projName, sizeof a->projName, "%s", a->song.projectName);
+}
+
 static void write_project(App *a, const char *path)
 {
     long need;
@@ -2854,6 +3807,8 @@ static void write_project(App *a, const char *path)
 
     commit_digits(a);
     a->song.tempo = (unsigned short)a->clock.tempo_x100;
+    remember_project(a, path);
+    paths_to_song(a);
     need = mia_song_bytes(&a->song);
     if (need < 1) {
         hint(a, "Could not save");
@@ -2984,6 +3939,8 @@ done:
     for (i = 0; i < MIA_KITS; i++)
         free((void *)a->song.kit[i].sample);
     a->song = *neu;
+    paths_from_song(a);
+    remember_project(a, path);
     a->scene = a->song.curScene;
     if (a->scene < 0 || a->scene >= MIA_SCENES)
         a->scene = 0;
@@ -3256,9 +4213,37 @@ static void audition_file(App *a)
     hint(a, truncated ? "Audition, first 30 seconds" : "Audition");
 }
 
+static int nav_dir(int ch);
+
+/* The save name follows the file under the cursor. Folders stay out of it. */
+static void note_highlighted(App *a)
+{
+    Ent *e;
+
+    if (a->pick.mode != PICK_SAVE || a->pick.focusName)
+        return;
+    if (a->pick.sel < 0 || a->pick.sel >= a->pick.count)
+        return;
+    e = &a->pick.ents[a->pick.sel];
+    if (e->dir)
+        return;
+    snprintf(a->pick.text, sizeof a->pick.text, "%s", e->name);
+}
+
 static void picker_key(App *a, const KeyIn *k)
 {
     int ch;
+    KeyIn local;
+
+    local = *k;
+    if (local.kind == KEYIN_CHAR && !local.ctrl && !local.meta) {
+        int dir;
+
+        dir = nav_dir(local.ch);
+        if (dir != 0)
+            local.kind = dir;
+    }
+    k = &local;
 
     if (k->kind == KEYIN_ESCAPE) {
         a->pick.on = 0;
@@ -3266,15 +4251,21 @@ static void picker_key(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN) {
-        if (a->pick.mode == PICK_SAVE && k->kind == KEYIN_DOWN && a->pick.focusName) {
+        int named;
+
+        named = a->pick.mode == PICK_SAVE || a->pick.mode == PICK_DIR;
+        if (named && k->kind == KEYIN_UP && a->pick.focusName)
+            return;
+        if (named && k->kind == KEYIN_DOWN && a->pick.focusName) {
             a->pick.focusName = 0;
             if (a->pick.sel < 0)
                 a->pick.sel = 0;
             if (a->pick.count > 0 && a->pick.sel >= a->pick.count)
                 a->pick.sel = a->pick.count - 1;
+            note_highlighted(a);
             return;
         }
-        if (a->pick.mode == PICK_SAVE && k->kind == KEYIN_UP && !a->pick.focusName
+        if (named && k->kind == KEYIN_UP && !a->pick.focusName
                 && (a->pick.count < 1 || a->pick.sel <= 0)) {
             a->pick.focusName = 1;
             return;
@@ -3290,13 +4281,26 @@ static void picker_key(App *a, const KeyIn *k)
             a->pick.sel = 0;
         if (a->pick.sel >= a->pick.count)
             a->pick.sel = a->pick.count - 1;
+        note_highlighted(a);
         return;
     }
     if (k->kind == KEYIN_LEFT) {
         enter_listed(a, "..");
         return;
     }
+    if (k->kind == KEYIN_RIGHT) {
+        if (a->pick.sel >= 0 && a->pick.sel < a->pick.count
+                && a->pick.ents[a->pick.sel].dir)
+            enter_listed(a, a->pick.ents[a->pick.sel].name);
+        return;
+    }
     if (k->kind == KEYIN_RETURN) {
+        if (a->pick.mode == PICK_DIR && (k->shift || a->pick.focusName)) {
+            snprintf(a->wavDir, sizeof a->wavDir, "%s", a->pick.dir);
+            a->pick.on = 0;
+            hint(a, "Export folder");
+            return;
+        }
         if (a->pick.mode == PICK_SAVE && a->pick.focusName) {
             save_current(a);
             return;
@@ -3307,6 +4311,8 @@ static void picker_key(App *a, const KeyIn *k)
             enter_listed(a, a->pick.ents[a->pick.sel].name);
             return;
         }
+        if (a->pick.mode == PICK_DIR)
+            return;
         if (a->pick.mode == PICK_SAVE) {
             snprintf(a->pick.text, sizeof a->pick.text, "%s", a->pick.ents[a->pick.sel].name);
             a->pick.focusName = 1;
@@ -3336,7 +4342,8 @@ static void picker_key(App *a, const KeyIn *k)
         return;
     }
     ch = (k->kind == KEYIN_CHAR) ? k->ch : -1;
-    if ((ch == 'a' || ch == 'A') && !k->shift && !k->ctrl && !k->meta) {
+    if (a->pick.mode == PICK_WAV && (ch == 'a' || ch == 'A')
+            && !k->shift && !k->ctrl && !k->meta) {
         audition_file(a);
         return;
     }
@@ -3347,9 +4354,6 @@ static void picker_key(App *a, const KeyIn *k)
         append_text(a, ch);
         return;
     }
-    append_text(a, ch);
-    a->pick.sel = 0;
-    picker_reload(a);
 }
 
 static void queue_pattern(MiaChannel *ch, int pat, int running)
@@ -3449,12 +4453,7 @@ static void nudge_ins(App *a, int small, int dir)
         return;
     }
     if (a->col == 2) {
-        v = (int)ch->mixPan + step;
-        if (v < 0)
-            v = 0;
-        if (v > 255)
-            v = 255;
-        ch->mixPan = (unsigned char)v;
+        nudge_mix_pan(&ch->mixPan, step);
         return;
     }
     if (a->col == 3) {
@@ -3464,27 +4463,20 @@ static void nudge_ins(App *a, int small, int dir)
         if (v > 2)
             v = 0;
         ch->instFilt = (unsigned char)v;
-        if (ch->instFilt != 0 && ch->instCut < 20)
-            ch->instCut = 1000;
         return;
     }
     if (a->col == 4) {
         v = (int)ch->instCut;
-        if (v < 20)
-            v = 1000;
         if (small)
             v += dir * 10;
         else if (dir > 0)
-            v *= 2;
-        else {
+            v = (v < 1) ? 20 : v * 2;
+        else
             v /= 2;
-            if (v < 20)
-                v = 20;
-        }
-        if (v < 20)
-            v = 20;
-        if (v > 20000)
-            v = 20000;
+        if (v < 0)
+            v = 0;
+        if (v > 22050)
+            v = 22050;
         ch->instCut = (unsigned short)v;
         if (ch->instFilt == 0)
             ch->instFilt = 1;
@@ -3877,15 +4869,9 @@ static void nudge_kit_field(App *a, int small, int dir)
     kit->used = 1;
     if (kit->voices < 1)
         kit->voices = MIA_POLY;
-    if (kit->cut < 20)
-        kit->cut = 1000;
     step = small ? dir : dir * 10;
     if (a->col == 0) {
-        v = (int)kit->instrument + dir;
-        if (v < 0)
-            v = 3;
-        if (v > 3)
-            v = 0;
+        v = step_inst((int)kit->instrument, dir);
         kit->instrument = (unsigned char)v;
         return;
     }
@@ -3964,14 +4950,34 @@ static void kit_nudge(App *a, int small, int dir)
     kit->used = 1;
     row = a->kitRow;
     step = small ? dir : dir * 10;
+    if (row < 0) {
+        int k;
+
+        k = a->kit + dir;
+        if (k < 0)
+            k = 0;
+        if (k >= MIA_KITS)
+            k = MIA_KITS - 1;
+        a->kit = k;
+        return;
+    }
     if (row == 0) {
         int v;
 
-        v = (int)kit->instrument + (dir > 0 ? 1 : 3);
-        kit->instrument = (unsigned char)(v & 3);
+        v = step_inst((int)kit->instrument, dir);
+        kit->instrument = (unsigned char)v;
         if (a->kit < MIA_CHANNELS)
             a->song.ch[a->kit].instrument = kit->instrument;
     } else if (row == 1) {
+        int u;
+
+        u = unit_of((int)ch->mixVol) + (small ? dir : dir * 5);
+        if (u < 0)
+            u = 0;
+        if (u > 100)
+            u = 100;
+        ch->mixVol = (unsigned char)byte_of_unit(u);
+    } else if (row == 2) {
         int t;
 
         t = (int)kit->tune + (small ? dir : dir * 12);
@@ -3980,29 +4986,22 @@ static void kit_nudge(App *a, int small, int dir)
         if (t > 48)
             t = 48;
         kit->tune = (signed char)t;
-    } else if (row == 2) {
-        int p;
-
-        p = (int)ch->mixPan + step;
-        if (p < -64)
-            p = -64;
-        if (p > 64)
-            p = 64;
-        ch->mixPan = (signed char)p;
     } else if (row == 3) {
+        nudge_mix_pan(&ch->mixPan, step);
+    } else if (row == 4) {
         kit->filt = (unsigned char)((kit->filt + (dir > 0 ? 1 : 2)) % 3);
         ch->instFilt = kit->filt;
-    } else if (row == 4) {
+    } else if (row == 5) {
         int c;
 
         c = (int)kit->cut + (small ? dir : dir * 50);
-        if (c < 20)
-            c = 20;
-        if (c > 4000)
-            c = 4000;
+        if (c < 0)
+            c = 0;
+        if (c > 22050)
+            c = 22050;
         kit->cut = (unsigned short)c;
         ch->instCut = kit->cut;
-    } else if (row == 5) {
+    } else if (row == 6) {
         int g;
 
         g = (int)ch->muteGroup + dir;
@@ -4011,7 +5010,7 @@ static void kit_nudge(App *a, int small, int dir)
         if (g > 8)
             g = 8;
         ch->muteGroup = (unsigned char)g;
-    } else if (row == 6) {
+    } else if (row == 7) {
         int g;
 
         g = (int)ch->muteGroup;
@@ -4025,9 +5024,9 @@ static void kit_nudge(App *a, int small, int dir)
                 p = MIA_POLY;
             a->song.groupPoly[g - 1] = (unsigned char)p;
         }
-    } else if (row == 7) {
-        ch->scRole = (unsigned char)((ch->scRole + (dir > 0 ? 1 : 2)) % 3);
     } else if (row == 8) {
+        ch->scRole = (unsigned char)((ch->scRole + (dir > 0 ? 1 : 2)) % 3);
+    } else if (row == 9) {
         int g;
 
         g = (int)ch->scGroup + dir;
@@ -4036,7 +5035,7 @@ static void kit_nudge(App *a, int small, int dir)
         if (g > 8)
             g = 8;
         ch->scGroup = (unsigned char)g;
-    } else if (row == 9) {
+    } else if (row == 10) {
         int d;
 
         d = (int)ch->scDepth + step;
@@ -4045,7 +5044,7 @@ static void kit_nudge(App *a, int small, int dir)
         if (d > 255)
             d = 255;
         ch->scDepth = (unsigned char)d;
-    } else if (row == 10) {
+    } else if (row == 11) {
         int v;
 
         v = (int)kit->voices + dir;
@@ -4054,11 +5053,11 @@ static void kit_nudge(App *a, int small, int dir)
         if (v > MIA_POLY)
             v = MIA_POLY;
         kit->voices = (unsigned char)v;
-    } else if (row == 11)
+    } else if (row == 12)
         bump_u16(&kit->adsrA, small ? dir : dir * 50, 0, 4000);
-    else if (row == 12)
+    else if (row == 13)
         bump_u16(&kit->adsrD, small ? dir : dir * 50, 0, 4000);
-    else if (row == 13) {
+    else if (row == 14) {
         int s;
 
         s = (int)kit->adsrS + step;
@@ -4067,9 +5066,76 @@ static void kit_nudge(App *a, int small, int dir)
         if (s > 255)
             s = 255;
         kit->adsrS = (unsigned char)s;
-    } else if (row == 14)
+    }     else if (row == 15)
         bump_u16(&kit->adsrR, small ? dir : dir * 50, 0, MIA_REL_MAX_MS);
-    else if (row >= KIT_LFO0 && row < KIT_ENV0) {
+    else if (row == KIT_ROOT) {
+        int n;
+
+        n = (int)kit->wavRoot + (small ? dir : dir * 12);
+        if (n < 1)
+            n = 1;
+        if (n > 127)
+            n = 127;
+        kit->wavRoot = (unsigned char)n;
+    } else if (row == KIT_LOOP0 || row == KIT_LOOP1) {
+        unsigned short *p;
+
+        p = row == KIT_LOOP0 ? &kit->wavLoopLo : &kit->wavLoopHi;
+        bump_u16(p, small ? dir : dir * 100, 0, 10000);
+    }     else if (row == KIT_FADE)
+        bump_u16(&kit->wavFade, small ? dir : dir * 50, 0, 1000);
+    else if (row == KIT_CHO)
+        kit->choOn = kit->choOn ? 0 : 1;
+    else if (row == KIT_DLY)
+        kit->dlyOn = kit->dlyOn ? 0 : 1;
+    else if (row == KIT_DLY_MS)
+        bump_u16(&kit->dlyMs, small ? dir : dir * 50, 2, 1000);
+    else if (row == KIT_DLY_FB || row == KIT_DLY_MIX) {
+        unsigned char *p;
+        int n;
+
+        p = row == KIT_DLY_FB ? &kit->dlyFb : &kit->dlyMix;
+        n = (int)(*p) + (small ? dir : dir * 10);
+        if (n < 0)
+            n = 0;
+        if (n > 255)
+            n = 255;
+        *p = (unsigned char)n;
+    } else if (row == KIT_SHAPE) {
+        int n;
+        int last;
+
+        last = mia_wt_count() - 1;
+        if (last < 0)
+            last = 0;
+        n = (int)kit->wtIndex + (small ? dir : dir * 25);
+        if (n < 0)
+            n = 0;
+        if (n > last)
+            n = last;
+        kit->wtIndex = (unsigned short)n;
+    } else if (row >= KIT_DELAY && row <= KIT_WIDTH) {
+        unsigned char *p;
+        int n;
+
+        p = &kit->choDelay;
+        if (row == KIT_DEPTH)
+            p = &kit->choDepth;
+        else if (row == KIT_SPEED)
+            p = &kit->choSpeed;
+        else if (row == KIT_MIX)
+            p = &kit->choMix;
+        else if (row == KIT_FB)
+            p = &kit->choFb;
+        else if (row == KIT_WIDTH)
+            p = &kit->choWidth;
+        n = (int)(*p) + (small ? dir : dir * 10);
+        if (n < 0)
+            n = 0;
+        if (n > 255)
+            n = 255;
+        *p = (unsigned char)n;
+    } else if (row >= KIT_LFO0 && row < KIT_ENV0) {
         MiaLfo *lfo;
         static const int order[4] = {
             MIA_DEST_PITCH, MIA_DEST_VOL, MIA_DEST_PAN, MIA_DEST_CUT
@@ -4111,7 +5177,10 @@ static void kit_nudge(App *a, int small, int dir)
         }
     } else if (row >= KIT_ENV0 && row < KIT_ROWS) {
         MiaEnv *env;
-        static const int order[3] = { MIA_DEST_VOL, MIA_DEST_PITCH, MIA_DEST_LFO };
+        static const int order[6] = {
+            MIA_DEST_VOL, MIA_DEST_PITCH, MIA_DEST_PAN, MIA_DEST_CUT,
+            MIA_DEST_LFO, MIA_DEST_LFO_RATE
+        };
         int ei;
         int col;
         int cur;
@@ -4124,12 +5193,14 @@ static void kit_nudge(App *a, int small, int dir)
         col = a->kitCol;
         if (col == 0) {
             cur = 0;
-            for (i = 0; i < 3; i++) {
+            for (i = 0; i < 6; i++) {
                 if (env->dest == order[i])
                     cur = i;
             }
-            cur = (cur + (dir > 0 ? 1 : 2)) % 3;
+            cur = (cur + (dir > 0 ? 1 : 5)) % 6;
             env->dest = (unsigned char)order[cur];
+            if (!env_aims_lfo(env->dest) && a->kitCol > 5)
+                a->kitCol = 0;
         } else if (col == 1) {
             int d;
 
@@ -4142,8 +5213,19 @@ static void kit_nudge(App *a, int small, int dir)
         } else if (col == 2)
             bump_u16(&env->atkMs, small ? dir : dir * 50, 0, 4000);
         else if (col == 3)
-            bump_u16(&env->susMs, small ? dir : dir * 50, 0, 30000);
-        else {
+            bump_u16(&env->decMs, small ? dir : dir * 50, 0, 4000);
+        else if (col == 4) {
+            int s;
+
+            s = (int)env->susLvl + step;
+            if (s < 0)
+                s = 0;
+            if (s > 255)
+                s = 255;
+            env->susLvl = (unsigned char)s;
+        } else if (col == 5)
+            bump_u16(&env->relMs, small ? dir : dir * 50, 0, 30000);
+        else if (env_aims_lfo(env->dest)) {
             int w;
 
             w = (int)kit->envLfo[ei] + dir;
@@ -4173,10 +5255,11 @@ static int nav_dir(int ch)
 }
 
 /*
- * Pages sit on a map. ctrl-j k l i walks it. On a pattern, ctrl-i inserts a line.
+ * Pages sit on a map. ctrl-j k l i and ctrl-arrows walk it.
+ * On a pattern, option-i inserts a line.
  * k1    k2    k3    k4   k5 k6 k7 k8
  * tr1   tr2   tr3   tr4  tr5 tr6 tr7 tr8
- * scene chain help  wav
+ * scene chain help  set  wav
  * A kit cell is MAP_KIT plus the column. The kit holds the instrument, LFOs, and envelopes.
  */
 #define MAP_ROWS 3
@@ -4186,8 +5269,8 @@ static int nav_dir(int ch)
 static int page_at(int row, int col)
 {
     static const int under[MAP_COLS] = {
-        PAGE_SCENE, PAGE_CHAIN, PAGE_HELP, PAGE_WAV,
-        -1, -1, -1, -1
+        PAGE_SCENE, PAGE_CHAIN, PAGE_HELP, PAGE_SET, PAGE_WAV,
+        -1, -1, -1
     };
 
     if (row < 0 || col < 0 || row >= MAP_ROWS || col >= MAP_COLS)
@@ -4253,6 +5336,8 @@ static const char *map_name(int page)
         return "mix";
     if (page == PAGE_HELP)
         return "help";
+    if (page == PAGE_SET)
+        return "set";
     if (page == PAGE_ENV)
         return "env";
     if (page == PAGE_INS)
@@ -4294,8 +5379,19 @@ static void move_page(App *a, int dir)
     int col;
     int next;
 
-    if (!find_page(a, &row, &col))
-        return;
+    if (!find_page(a, &row, &col)) {
+        int saved;
+
+        saved = a->page;
+        if (a->backPage < 0)
+            return;
+        a->page = a->backPage;
+        if (!find_page(a, &row, &col)) {
+            a->page = saved;
+            return;
+        }
+        a->page = saved;
+    }
     if (dir == KEYIN_UP)
         row--;
     else if (dir == KEYIN_DOWN)
@@ -4547,10 +5643,10 @@ static void nudge_shift(App *a, int ch)
     lower = ch;
     if (lower >= 'A' && lower <= 'Z')
         lower = lower - 'A' + 'a';
-    big = (lower == 'u' || lower == 'i');
-    if (lower == 'k' || lower == 'u')
+    big = (lower == 'i' || lower == 'o');
+    if (lower == 'k' || lower == 'i')
         dir = -1;
-    else if (lower == 'l' || lower == 'i')
+    else if (lower == 'l' || lower == 'o')
         dir = 1;
     else
         return;
@@ -4573,6 +5669,52 @@ static void nudge_shift(App *a, int ch)
         wav_nudge(a, dir * (big ? 10 : 1));
 }
 
+static void edit_arrow(App *a, int kind)
+{
+    int dir;
+    int step;
+    int big;
+
+    big = (kind == KEYIN_LEFT || kind == KEYIN_RIGHT);
+    dir = (kind == KEYIN_UP || kind == KEYIN_RIGHT) ? 1 : -1;
+    if (!big)
+        step = 1;
+    else if (on_seq(a) && a->col == 0 && a->song.ch[a->ch].hzMode
+            && a->song.ch[a->ch].instrument != MIA_NOISE)
+        step = 100;
+    else if (a->col == COL_AK || a->col == COL_SU || a->col == COL_DU)
+        step = 50;
+    else if (note_octave_step(a))
+        step = 12;
+    else
+        step = 10;
+    nudge_cell(a, dir * step);
+}
+
+static void edit_open_value(App *a, int kind)
+{
+    int big;
+    int dir;
+
+    big = (kind == KEYIN_LEFT || kind == KEYIN_RIGHT);
+    dir = (kind == KEYIN_UP || kind == KEYIN_RIGHT) ? 1 : -1;
+    if (a->knob >= 0)
+        nudge_knob(a, big ? 0 : 1, dir);
+    else if (on_kit(a))
+        kit_nudge(a, big ? 0 : 1, dir);
+    else
+        edit_arrow(a, kind);
+}
+
+static void write_step_note(App *a, int pc)
+{
+    if (pc >= 0)
+        play_piano(a, pc);
+    put_note(a, pc < 0 ? (unsigned char)MIA_NOTE_REST : make_note(pc, a->keyOct));
+    move_row(a, 1);
+    a->field = 1;
+}
+
 static void cursor_edge(App *a, int bottom)
 {
     commit_digits(a);
@@ -4582,7 +5724,7 @@ static void cursor_edge(App *a, int bottom)
     else if (on_env(a))
         a->env = bottom ? MIA_ENVS - 1 : 0;
     else if (on_kit(a))
-        a->kitRow = bottom ? KIT_ROWS - 1 : 0;
+        a->kitRow = bottom ? KIT_ROWS - 1 : -1;
     else if (on_scene(a))
         a->row = bottom ? MIA_SCENES - 1 : 0;
     else if (on_chain(a))
@@ -4608,6 +5750,24 @@ static void cursor_edge(App *a, int bottom)
     reveal(a);
 }
 
+static int loop_here(const App *a)
+{
+    const MiaChannel *ch;
+
+    if (!on_seq(a) || a->ch < 0 || a->ch >= MIA_CHANNELS)
+        return 0;
+    ch = &a->song.ch[a->ch];
+    return ch->loopOn && (int)ch->loopPat == (int)ch->editPat;
+}
+
+static void clear_loop(App *a)
+{
+    if (!loop_here(a))
+        return;
+    a->song.ch[a->ch].loopOn = 0;
+    hint(a, "Loop cleared");
+}
+
 static void toggle_loop(App *a)
 {
     MiaChannel *ch;
@@ -4615,25 +5775,15 @@ static void toggle_loop(App *a)
     int hi;
     int n;
 
-    if (!on_seq(a))
+    if (!on_seq(a) || !a->visual)
         return;
     ch = &a->song.ch[a->ch];
     n = (int)edit_of(a)->length;
     if (n < 1)
         n = 1;
-    if (ch->loopOn && (int)ch->loopPat == (int)ch->editPat) {
-        ch->loopOn = 0;
-        hint(a, "Loop cleared");
-        return;
-    }
-    if (a->visual) {
-        lo = range_lo(a);
-        hi = range_hi(a);
-        a->visual = 0;
-    } else {
-        lo = a->row;
-        hi = a->row;
-    }
+    lo = range_lo(a);
+    hi = range_hi(a);
+    a->visual = 0;
     if (lo < 0)
         lo = 0;
     if (hi >= n)
@@ -4700,6 +5850,7 @@ static void new_project(App *a)
     a->digitN = 0;
     a->visual = 0;
     a->playKeys = 0;
+    a->field = 0;
     a->top = 0;
     a->jamOn = 0;
     a->keyOct = 4;
@@ -4707,6 +5858,13 @@ static void new_project(App *a)
     a->haveLine = 0;
     a->haveCell = 0;
     a->pick.on = 0;
+    a->wtOn = 0;
+    a->projDir[0] = 0;
+    a->projName[0] = 0;
+    a->wavPct = -1;
+    if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
+        snprintf(a->wavDir, sizeof a->wavDir, ".");
+    snprintf(a->wavName, sizeof a->wavName, "scene.wav");
     hint(a, "New project");
 }
 
@@ -4714,7 +5872,383 @@ static int shift_edit_key(int ch)
 {
     if (ch >= 'A' && ch <= 'Z')
         ch = ch - 'A' + 'a';
-    return ch == 'k' || ch == 'l' || ch == 'u' || ch == 'i';
+    return ch == 'k' || ch == 'l' || ch == 'i' || ch == 'o';
+}
+
+static int wt_hit(const char *name, const char *find)
+{
+    int i;
+    int j;
+
+    if (find == 0 || find[0] == 0)
+        return 1;
+    for (i = 0; name[i] != 0; i++) {
+        for (j = 0; find[j] != 0; j++) {
+            int a;
+            int b;
+
+            a = name[i + j];
+            b = find[j];
+            if (a >= 'A' && a <= 'Z')
+                a = a - 'A' + 'a';
+            if (b >= 'A' && b <= 'Z')
+                b = b - 'A' + 'a';
+            if (a == 0 || a != b)
+                break;
+        }
+        if (find[j] == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int wt_match_count(const App *a)
+{
+    int i;
+    int n;
+    int c;
+
+    n = mia_wt_count();
+    c = 0;
+    for (i = 0; i < n; i++) {
+        if (wt_hit(mia_wt_name(i), a->wtFind))
+            c++;
+    }
+    return c;
+}
+
+static int wt_nth(const App *a, int nth)
+{
+    int i;
+    int n;
+    int c;
+
+    n = mia_wt_count();
+    c = 0;
+    for (i = 0; i < n; i++) {
+        if (!wt_hit(mia_wt_name(i), a->wtFind))
+            continue;
+        if (c == nth)
+            return i;
+        c++;
+    }
+    return 0;
+}
+
+static MiaKit *wt_kit(App *a)
+{
+    int i;
+
+    i = a->kit;
+    if (i < 0 || i >= MIA_KITS)
+        i = a->ch;
+    if (i < 0 || i >= MIA_KITS)
+        i = 0;
+    return &a->song.kit[i];
+}
+
+static void wt_hear(App *a)
+{
+    int n;
+    int idx;
+
+    n = wt_match_count(a);
+    if (n < 1)
+        return;
+    if (a->wtSel < 0)
+        a->wtSel = 0;
+    if (a->wtSel >= n)
+        a->wtSel = n - 1;
+    idx = wt_nth(a, a->wtSel);
+    wt_kit(a)->wtIndex = (unsigned short)idx;
+}
+
+static void wt_open(App *a)
+{
+    MiaKit *kit;
+
+    kit = wt_kit(a);
+    a->wtOn = 1;
+    a->wtRow = 7;
+    a->wtField = 0;
+    a->wtFind[0] = 0;
+    a->digits = -1;
+    a->digitN = 0;
+    a->field = 0;
+    a->wtSel = (int)kit->wtIndex;
+    if (a->wtSel < 0 || a->wtSel >= mia_wt_count())
+        a->wtSel = 0;
+    a->wtTop = a->wtSel - 8;
+    if (a->wtTop < 0)
+        a->wtTop = 0;
+}
+
+static void wt_nudge_knob(App *a, int delta)
+{
+    MiaKit *kit;
+    unsigned char *p;
+    int v;
+
+    kit = wt_kit(a);
+    if (a->wtRow == 0)
+        p = &kit->choDelay;
+    else if (a->wtRow == 1)
+        p = &kit->choDepth;
+    else if (a->wtRow == 2)
+        p = &kit->choSpeed;
+    else if (a->wtRow == 3)
+        p = &kit->choMix;
+    else if (a->wtRow == 4)
+        p = &kit->choFb;
+    else
+        p = &kit->choWidth;
+    v = (int)(*p) + delta;
+    if (v < 0)
+        v = 0;
+    if (v > 255)
+        v = 255;
+    *p = (unsigned char)v;
+    a->digits = v;
+    a->digitN = 1;
+}
+
+static void wt_type_find(App *a, int ch)
+{
+    int n;
+
+    if (ch >= 'A' && ch <= 'Z')
+        ch = ch - 'A' + 'a';
+    n = (int)strlen(a->wtFind);
+    if (n + 1 >= (int)sizeof a->wtFind)
+        return;
+    a->wtFind[n] = (char)ch;
+    a->wtFind[n + 1] = 0;
+    a->wtSel = 0;
+    a->wtTop = 0;
+    a->wtRow = 7;
+    wt_hear(a);
+}
+
+static void wt_back_find(App *a)
+{
+    int n;
+
+    n = (int)strlen(a->wtFind);
+    if (n > 0)
+        a->wtFind[n - 1] = 0;
+    a->wtSel = 0;
+    a->wtTop = 0;
+    wt_hear(a);
+}
+
+static void wt_key(App *a, const KeyIn *key)
+{
+    KeyIn local;
+    int ch;
+    int text;
+    int num;
+    int step;
+    int n;
+
+    local = *key;
+    ch = (local.kind == KEYIN_CHAR) ? local.ch : -1;
+    text = a->wtField && a->wtRow == 6;
+    num = a->wtField && a->wtRow >= 0 && a->wtRow < 6;
+    if (!text && !local.ctrl && !local.meta && local.kind == KEYIN_CHAR) {
+        int dir;
+
+        dir = nav_dir(ch);
+        if (dir != 0)
+            local.kind = dir;
+    }
+    if (local.kind == KEYIN_ESCAPE) {
+        if (a->wtField) {
+            a->wtField = 0;
+            a->digits = -1;
+            a->digitN = 0;
+            return;
+        }
+        a->wtOn = 0;
+        return;
+    }
+    if (text && local.kind == KEYIN_DELETE) {
+        wt_back_find(a);
+        return;
+    }
+    if (text && local.kind == KEYIN_CHAR && ch >= 32 && ch < 127) {
+        wt_type_find(a, ch);
+        return;
+    }
+    if (num && local.kind == KEYIN_CHAR && ch >= '0' && ch <= '9') {
+        int v;
+
+        if (a->digits < 0 || a->digitN <= 0)
+            v = ch - '0';
+        else
+            v = a->digits * 10 + (ch - '0');
+        a->digitN++;
+        if (v > 255) {
+            v = ch - '0';
+            a->digitN = 1;
+        }
+        a->digits = v;
+        if (a->wtRow == 0)
+            wt_kit(a)->choDelay = (unsigned char)v;
+        else if (a->wtRow == 1)
+            wt_kit(a)->choDepth = (unsigned char)v;
+        else if (a->wtRow == 2)
+            wt_kit(a)->choSpeed = (unsigned char)v;
+        else if (a->wtRow == 3)
+            wt_kit(a)->choMix = (unsigned char)v;
+        else if (a->wtRow == 4)
+            wt_kit(a)->choFb = (unsigned char)v;
+        else
+            wt_kit(a)->choWidth = (unsigned char)v;
+        return;
+    }
+    if (num && (local.kind == KEYIN_UP || local.kind == KEYIN_DOWN
+            || local.kind == KEYIN_LEFT || local.kind == KEYIN_RIGHT)) {
+        int dir;
+        int big;
+
+        dir = (local.kind == KEYIN_UP || local.kind == KEYIN_RIGHT) ? 1 : -1;
+        big = (local.kind == KEYIN_LEFT || local.kind == KEYIN_RIGHT);
+        wt_nudge_knob(a, big || local.shift ? dir * 10 : dir);
+        return;
+    }
+    if (local.kind == KEYIN_RETURN) {
+        if (a->wtRow < 7) {
+            a->wtField = a->wtField ? 0 : 1;
+            a->digits = -1;
+            a->digitN = 0;
+            return;
+        }
+        wt_hear(a);
+        a->wtOn = 0;
+        hint(a, mia_wt_name(wt_kit(a)->wtIndex));
+        return;
+    }
+    if (local.kind == KEYIN_DELETE) {
+        wt_back_find(a);
+        return;
+    }
+    if (!text && local.kind == KEYIN_CHAR && ch >= 32 && ch < 127
+            && ch != 'i' && ch != 'I' && ch != 'j' && ch != 'J'
+            && ch != 'k' && ch != 'K' && ch != 'l' && ch != 'L') {
+        wt_type_find(a, ch);
+        return;
+    }
+    n = wt_match_count(a);
+    step = local.shift ? 10 : 1;
+    if (local.kind == KEYIN_LEFT || local.kind == KEYIN_RIGHT)
+        step = local.shift ? 10 : 25;
+    if (local.kind == KEYIN_UP || local.kind == KEYIN_LEFT) {
+        if (a->wtRow >= 7) {
+            a->wtSel -= step;
+            if (a->wtSel < 0) {
+                a->wtSel = 0;
+                if (local.kind == KEYIN_UP)
+                    a->wtRow = 6;
+            }
+            wt_hear(a);
+        } else if (a->wtRow > 0) {
+            a->wtField = 0;
+            a->wtRow--;
+        }
+        return;
+    }
+    if (local.kind == KEYIN_DOWN || local.kind == KEYIN_RIGHT) {
+        if (a->wtRow < 7) {
+            a->wtField = 0;
+            a->wtRow++;
+            if (a->wtRow >= 7)
+                wt_hear(a);
+        } else if (n > 0) {
+            a->wtSel += step;
+            if (a->wtSel >= n)
+                a->wtSel = n - 1;
+            wt_hear(a);
+        }
+        return;
+    }
+}
+
+static void draw_wt(App *a, Screen *s, int y0, int height)
+{
+    MiaKit *kit;
+    char line[80];
+    int matches;
+    int y;
+    int listH;
+    int i;
+    int shown;
+    const char *labels[7];
+    int values[6];
+
+    kit = wt_kit(a);
+    matches = wt_match_count(a);
+    if (matches > 0 && a->wtSel >= matches)
+        a->wtSel = matches - 1;
+    if (a->wtSel < 0)
+        a->wtSel = 0;
+    snprintf(line, sizeof line, "cycles   %d", matches);
+    put_str(s, 0, y0, line, -1, 0);
+    labels[0] = "delay";
+    labels[1] = "depth";
+    labels[2] = "speed";
+    labels[3] = "mix";
+    labels[4] = "feedback";
+    labels[5] = "width";
+    labels[6] = "find";
+    values[0] = (int)kit->choDelay;
+    values[1] = (int)kit->choDepth;
+    values[2] = (int)kit->choSpeed;
+    values[3] = (int)kit->choMix;
+    values[4] = (int)kit->choFb;
+    values[5] = (int)kit->choWidth;
+    y = y0 + 1;
+    for (i = 0; i < 7 && (y - y0) < height; i++) {
+        int on;
+
+        if (i < 6) {
+            if (a->wtField && a->wtRow == i && a->digits >= 0)
+                snprintf(line, sizeof line, "%-12s%d", labels[i], a->digits);
+            else
+                snprintf(line, sizeof line, "%-12s%d", labels[i], values[i]);
+        } else
+            snprintf(line, sizeof line, "%-12s%s", labels[i], a->wtFind);
+        on = a->wtRow == i;
+        put_str(s, 0, y, line, on ? 12 : -1, on ? (int)strlen(line) - 12 : 0);
+        y++;
+    }
+    listH = height - (y - y0);
+    if (listH < 1)
+        listH = 1;
+    if (a->wtRow >= 7) {
+        if (a->wtSel < a->wtTop)
+            a->wtTop = a->wtSel;
+        if (a->wtSel >= a->wtTop + listH)
+            a->wtTop = a->wtSel - listH + 1;
+    }
+    if (a->wtTop < 0)
+        a->wtTop = 0;
+    for (i = 0; i < listH && (y - y0) < height; i++) {
+        int nth;
+        int on;
+        const char *name;
+
+        nth = a->wtTop + i;
+        if (nth >= matches)
+            break;
+        name = mia_wt_name(wt_nth(a, nth));
+        snprintf(line, sizeof line, "%s", name);
+        on = a->wtRow >= 7 && nth == a->wtSel;
+        shown = (int)strlen(line);
+        if (shown > 40)
+            shown = 40;
+        put_str(s, 0, y, line, on ? 0 : -1, on ? shown : 0);
+        y++;
+    }
 }
 
 static void dispatch(App *a, const KeyIn *k)
@@ -4726,6 +6260,10 @@ static void dispatch(App *a, const KeyIn *k)
 
     ch = (k->kind == KEYIN_CHAR) ? k->ch : -1;
     shift = k->shift;
+    if (a->wtOn && !(k->kind == KEYIN_CHAR && k->ctrl && ch == 'q')) {
+        wt_key(a, k);
+        return;
+    }
     if (k->kind == KEYIN_CHAR && k->ctrl && !k->meta) {
         int dir;
 
@@ -4742,7 +6280,10 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
         if (ch == 'e') {
-            goto_page(a, PAGE_WAV);
+            if (on_wav(a))
+                export_wav(a);
+            else
+                goto_page(a, PAGE_WAV);
             return;
         }
         if (!a->pick.on && shift && (ch == 'c' || ch == 'v')) {
@@ -4768,10 +6309,6 @@ static void dispatch(App *a, const KeyIn *k)
                 paste_line(a);
             return;
         }
-        if (!a->pick.on && ch == 'i' && on_seq(a)) {
-            insert_below(a);
-            return;
-        }
         if (!a->pick.on && (dir = nav_dir(ch)) != 0) {
             move_page(a, dir);
             return;
@@ -4781,6 +6318,21 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
     }
+    if (!a->pick.on && on_wav(a) && a->field) {
+        KeyIn editing;
+
+        editing = *k;
+        if (editing.kind == KEYIN_CHAR && !editing.ctrl && !editing.meta
+                && a->row != 4) {
+            int dir;
+
+            dir = nav_dir(editing.ch);
+            if (dir != 0)
+                editing.kind = dir;
+        }
+        wav_key(a, &editing);
+        return;
+    }
     if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'c' || ch == 'C')) {
         clear_pattern(a);
         return;
@@ -4789,12 +6341,25 @@ static void dispatch(App *a, const KeyIn *k)
         new_project(a);
         return;
     }
-    if (!a->pick.on && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta && (ch == 'p' || ch == 'P') && !shift) {
+    if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'i' || ch == 'I') && on_seq(a)) {
+        a->field = 0;
+        insert_below(a);
+        return;
+    }
+    if (!a->pick.on && !(on_wav(a) && a->row == 4)
+            && !(a->field && on_seq(a) && cm_slot(a->col) >= 0
+            && (ch == 'p' || ch == 'P' || ch == 's' || ch == 'S'
+                || ch == 'd' || ch == 'D' || ch == 'b' || ch == 'B'))
+            && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta && (ch == 'p' || ch == 'P') && !shift) {
         a->playKeys = a->playKeys ? 0 : 1;
         hint(a, a->playKeys ? "Piano on" : "Piano off");
         return;
     }
-    if (!a->pick.on && a->playKeys && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta) {
+    if (!a->pick.on && !(on_wav(a) && a->row == 4)
+            && a->playKeys && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta
+            && !(a->field && on_seq(a) && cm_slot(a->col) >= 0
+                && (ch == 'p' || ch == 'P' || ch == 's' || ch == 'S'
+                    || ch == 'd' || ch == 'D' || ch == 'b' || ch == 'B'))) {
         int c;
         int pc;
 
@@ -4805,35 +6370,147 @@ static void dispatch(App *a, const KeyIn *k)
             bump_key_oct(a, c == 'z' ? -1 : 1);
             return;
         }
+        if (!shift && c == 'r' && a->field && on_seq(a) && is_note_col(a->col)) {
+            write_step_note(a, -1);
+            return;
+        }
         if (!shift) {
             pc = piano_pc(c);
             if (pc >= 0) {
-                play_piano(a, pc);
+                if (a->field && on_seq(a) && is_note_col(a->col))
+                    write_step_note(a, pc);
+                else
+                    play_piano(a, pc);
                 return;
             }
         }
         if ((c >= 'a' && c <= 'z') || (ch >= '0' && ch <= '9'))
             return;
     }
-    if (!a->pick.on && shift && !k->ctrl && !k->meta && shift_edit_key(ch)) {
-        nudge_shift(a, ch);
-        return;
-    }
-    if (!a->pick.on && !k->ctrl && !k->meta && (ch == '_' || ch == '+')) {
+    if (!a->pick.on && !(on_wav(a) && a->row == 4)
+            && !k->ctrl && !k->meta && (ch == '_' || ch == '+')) {
         bump_key_oct(a, ch == '_' ? -1 : 1);
         return;
     }
+    if (!a->pick.on && !k->ctrl && !k->meta
+            && (a->knob >= 0 || on_seq(a) || on_kit(a))) {
+        if (!a->field && k->kind == KEYIN_RETURN) {
+            if (a->knob == 7) {
+                a->jamOn = a->jamOn ? 0 : 1;
+                hint(a, a->jamOn ? "Jam Sync on" : "Jam Sync off");
+                return;
+            }
+            if (a->knob < 0 && on_kit(a) && a->kitRow == KIT_SHAPE) {
+                wt_open(a);
+                return;
+            }
+            a->field = 1;
+            hint(a, "Editing");
+            return;
+        }
+        if (a->field) {
+            if (k->kind == KEYIN_ESCAPE) {
+                a->digits = -1;
+                a->digitN = 0;
+                a->field = 0;
+                a->playKeys = 0;
+                return;
+            }
+            if (k->kind == KEYIN_RETURN) {
+                if (!(a->playKeys && on_seq(a) && a->knob < 0)) {
+                    commit_digits(a);
+                    a->field = 0;
+                    hint(a, "Locked");
+                }
+                return;
+            }
+            if (!a->playKeys
+                    && (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN
+                        || k->kind == KEYIN_LEFT || k->kind == KEYIN_RIGHT)) {
+                edit_open_value(a, k->kind);
+                return;
+            }
+            if (!a->playKeys && k->kind == KEYIN_CHAR && !shift
+                    && ch >= '0' && ch <= '9') {
+                type_digit(a, ch - '0');
+                return;
+            }
+            if (k->kind == KEYIN_CHAR && on_seq(a) && cm_slot(a->col) >= 0) {
+                int c;
+                int kind;
+                int arg;
+
+                c = ch;
+                if (c >= 'A' && c <= 'Z')
+                    c = c - 'A' + 'a';
+                kind = 0;
+                if (c == 'p')
+                    kind = MIA_CMD_PROB;
+                else if (c == 's')
+                    kind = MIA_CMD_SWING;
+                else if (c == 'd')
+                    kind = MIA_CMD_SLIDE;
+                else if (c == 'b')
+                    kind = MIA_CMD_BPM;
+                if (kind != 0) {
+                    arg = 100;
+                    if (kind == MIA_CMD_SLIDE)
+                        arg = 0;
+                    if (kind == MIA_CMD_BPM) {
+                        arg = (int)(a->clock.tempo_x100 / 100U);
+                        if (arg < 20)
+                            arg = 20;
+                        if (arg > 255)
+                            arg = 255;
+                    }
+                    place_cmd(a, kind, arg, 1);
+                    if (kind == MIA_CMD_PROB)
+                        hint(a, "Probability");
+                    else if (kind == MIA_CMD_SWING)
+                        hint(a, "Swing");
+                    else if (kind == MIA_CMD_SLIDE)
+                        hint(a, "Slide");
+                    else
+                        hint(a, "BPM");
+                    return;
+                }
+            }
+            if (!a->playKeys && k->kind == KEYIN_CHAR) {
+                int dir;
+                int bareL;
+
+                bareL = on_seq(a) && a->visual && !shift && (ch == 'l' || ch == 'L');
+                dir = nav_dir(ch);
+                if (dir != 0 && !bareL) {
+                    edit_open_value(a, dir);
+                    return;
+                }
+                a->digits = -1;
+                a->digitN = 0;
+                a->field = 0;
+                if (ch == 's' || ch == 'S' || ch == 'p' || ch == 'P'
+                        || ch == 'd' || ch == 'D' || ch == 'b' || ch == 'B')
+                    return;
+            }
+        }
+    }
+    if (!a->pick.on && !k->meta && !k->ctrl
+            && (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN
+                || k->kind == KEYIN_LEFT || k->kind == KEYIN_RIGHT))
+        return;
     moved = *k;
-    /* Option-i j k l still edit. Unshifted l sets the loop, so it stays a letter.
-       Shift-k l u i already edited a value, above. */
+    /* Option-i j k l still edit. L sets a loop only while highlighting.
+       Shift-i k j l jump the cursor by 10. */
     if (!a->pick.on && !moved.ctrl && moved.kind == KEYIN_CHAR) {
         int dir;
         int bareL;
+        int typingName;
 
-        bareL = on_seq(a) && !moved.meta && !moved.shift
+        typingName = on_wav(a) && a->row == 4;
+        bareL = on_seq(a) && a->visual && !moved.meta && !moved.shift
             && (moved.ch == 'l' || moved.ch == 'L');
         dir = nav_dir(moved.ch);
-        if (dir != 0 && !bareL)
+        if (dir != 0 && !bareL && !typingName)
             moved.kind = dir;
     }
     k = &moved;
@@ -4845,7 +6522,11 @@ static void dispatch(App *a, const KeyIn *k)
         goto_page(a, PAGE_HELP);
         return;
     }
-    if (!(on_wav(a) && a->row == 3)) {
+    if (!k->ctrl && !k->meta && ch == '~') {
+        goto_page(a, PAGE_SET);
+        return;
+    }
+    if (!(on_wav(a) && (a->row == 3 || a->row == 4))) {
         page = channel_page(ch, shift || k->ctrl);
         if (page >= 0) {
             goto_page(a, page);
@@ -4869,33 +6550,40 @@ static void dispatch(App *a, const KeyIn *k)
         if (k->kind == KEYIN_LEFT) {
             if (k->meta)
                 nudge_knob(a, 0, -1);
-            else {
-                a->knob--;
-                if (a->knob == 4)
-                    a->knob = 3;
-                if (a->knob < 0)
-                    a->knob = knob_max(a);
-            }
+            else
+                a->knob = -1;
         } else if (k->kind == KEYIN_RIGHT) {
             if (k->meta)
                 nudge_knob(a, 0, 1);
-            else {
-                a->knob++;
-                if (a->knob == 4)
-                    a->knob = 5;
-                if (a->knob > knob_max(a))
-                    a->knob = 0;
-            }
         } else if (k->kind == KEYIN_UP) {
             if (k->meta)
                 nudge_knob(a, 1, 1);
+            else
+                a->knob = side_step(a->knob, -1);
         } else if (k->meta && k->kind != KEYIN_RETURN) {
             nudge_knob(a, 1, -1);
-        } else if (k->kind == KEYIN_RETURN && a->knob == 7) {
-            a->jamOn = a->jamOn ? 0 : 1;
-            hint(a, a->jamOn ? "Jam Sync on" : "Jam Sync off");
+        } else if (k->kind == KEYIN_DOWN) {
+            a->knob = side_step(a->knob, 1);
         } else {
             a->knob = -1;
+        }
+        return;
+    }
+    if (on_help(a) || on_set(a)) {
+        if (k->kind == KEYIN_ESCAPE) {
+            goto_page(a, a->backPage);
+            return;
+        }
+        if (k->ctrl && !k->meta && (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN
+                || k->kind == KEYIN_LEFT || k->kind == KEYIN_RIGHT)) {
+            move_page(a, k->kind);
+            return;
+        }
+    }
+    if (on_set(a)) {
+        if (k->kind == KEYIN_RETURN || (ch == ' ' && !k->ctrl && !k->meta)) {
+            a->followPlay = a->followPlay ? 0 : 1;
+            hint(a, a->followPlay ? "Playhead scrolls the page" : "Playhead stays put");
         }
         return;
     }
@@ -4905,19 +6593,19 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
         if (ch == ',') {
-            nudge_master(a, -1);
+            cycle_instrument(a, -1);
             return;
         }
         if (ch == '.') {
-            nudge_master(a, 1);
+            cycle_instrument(a, 1);
             return;
         }
         if (ch == '<') {
-            nudge_master(a, -16);
+            nudge_master(a, -5);
             return;
         }
         if (ch == '>') {
-            nudge_master(a, 16);
+            nudge_master(a, 5);
             return;
         }
         if (k->kind == KEYIN_UP && a->helpTop > 0) {
@@ -4939,6 +6627,14 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_LEFT) {
+        if (k->ctrl && !k->meta) {
+            move_page(a, KEYIN_LEFT);
+            return;
+        }
+        if (shift && !k->ctrl && !k->meta && on_seq(a)) {
+            move_col(a, -10);
+            return;
+        }
         if (k->meta && on_ins(a))
             nudge_ins(a, 0, -1);
         else if (k->meta && on_chain(a))
@@ -4961,8 +6657,34 @@ static void dispatch(App *a, const KeyIn *k)
             move_ins(a, -1);
         else if (on_chain(a))
             move_col(a, -1);
-        else if (on_kit(a))
+        else if (on_kit(a)) {
+            if (!a->field && (kit_fx(a->kitRow) || kit_machine(a->kitRow))) {
+                int slot;
+                int mach;
+                int left;
+
+                if (kit_fx(a->kitRow))
+                    slot = kit_fx_slot(kit_inst(a), a->kitRow);
+                else
+                    slot = machine_slot(kit_inst(a), a->kitRow);
+                mach = kit_fx(a->kitRow) ? row_at_machine_slot(kit_inst(a), slot) : -1;
+                if (mach >= 0) {
+                    commit_digits(a);
+                    a->kitRow = mach;
+                    return;
+                }
+                left = kit_left_at_slot(slot);
+                if (left >= 0) {
+                    commit_digits(a);
+                    a->kitRow = left;
+                } else if (kit_machine(a->kitRow)) {
+                    commit_digits(a);
+                    a->kitRow = 0;
+                }
+                return;
+            }
             move_col(a, -1);
+        }
         else if (on_scene(a))
             move_scene(a, 0, -1);
         else if (on_mix(a))
@@ -4976,6 +6698,18 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_RIGHT) {
+        if (k->ctrl && !k->meta) {
+            move_page(a, KEYIN_RIGHT);
+            return;
+        }
+        if (shift && !k->ctrl && !k->meta && on_seq(a)) {
+            move_col(a, 10);
+            return;
+        }
+        if (!k->meta && !shift && at_right_edge(a)) {
+            enter_side(a);
+            return;
+        }
         if (k->meta && on_ins(a))
             nudge_ins(a, 0, 1);
         else if (k->meta && on_chain(a))
@@ -4998,8 +6732,41 @@ static void dispatch(App *a, const KeyIn *k)
             move_ins(a, 1);
         else if (on_chain(a))
             move_col(a, 1);
-        else if (on_kit(a))
+        else if (on_kit(a)) {
+            if (!a->field && kit_machine(a->kitRow)) {
+                int fx;
+
+                fx = kit_fx_at_slot(kit_inst(a),
+                    machine_slot(kit_inst(a), a->kitRow));
+                if (fx >= 0) {
+                    commit_digits(a);
+                    a->kitRow = fx;
+                }
+                return;
+            }
+            if (!a->field && kit_fx(a->kitRow))
+                return;
+            if (!a->field) {
+                int slot;
+                int fx;
+                int mach;
+
+                slot = kit_left_slot(a->kitRow);
+                mach = row_at_machine_slot(kit_inst(a), slot);
+                if (mach >= 0 && (a->kitRow < KIT_LFO0 || a->kitCol >= 6)) {
+                    commit_digits(a);
+                    a->kitRow = mach;
+                    return;
+                }
+                fx = kit_fx_at_slot(kit_inst(a), slot);
+                if (fx >= 0 && a->kitCol <= 0) {
+                    commit_digits(a);
+                    a->kitRow = fx;
+                    return;
+                }
+            }
             move_col(a, 1);
+        }
         else if (on_scene(a))
             move_scene(a, 0, 1);
         else if (on_mix(a))
@@ -5013,6 +6780,10 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_UP) {
+        if (k->ctrl && !k->meta) {
+            move_page(a, KEYIN_UP);
+            return;
+        }
         if (k->meta && on_ins(a))
             nudge_ins(a, 1, 1);
         else if (k->meta && on_chain(a))
@@ -5056,10 +6827,7 @@ static void dispatch(App *a, const KeyIn *k)
             move_mix(a, -1, 0);
         else if (on_jam(a))
             return;
-        else if ((on_seq(a) && a->row == 0) || (on_lfo(a) && a->lfo == 0) || (on_env(a) && a->env == 0)) {
-            commit_digits(a);
-            a->knob = 0;
-        } else if (on_lfo(a)) {
+        else if (on_lfo(a)) {
             commit_digits(a);
             a->lfo--;
             clamp_cursor(a);
@@ -5076,6 +6844,10 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_DOWN || k->kind == KEYIN_RETURN) {
+        if (k->kind == KEYIN_DOWN && k->ctrl && !k->meta) {
+            move_page(a, KEYIN_DOWN);
+            return;
+        }
         if (k->meta && k->kind != KEYIN_RETURN && on_ins(a))
             nudge_ins(a, 1, -1);
         else if (k->meta && k->kind != KEYIN_RETURN && on_chain(a))
@@ -5244,17 +7016,14 @@ static void dispatch(App *a, const KeyIn *k)
             } else if (a->col != 3 && a->col != 7) {
                 type_digit(a, digit);
             }
-        }         else if (on_scene(a) || on_kit(a) || on_chain(a))
+        }         else if (on_scene(a) || on_chain(a))
             type_digit(a, digit);
+        else if (on_kit(a))
+            ;
         else if (on_mix(a))
             type_digit(a, digit);
-        else if (on_seq(a) && a->col == 0 && a->song.ch[a->ch].hzMode
-                && a->song.ch[a->ch].instrument != MIA_NOISE)
-            type_digit(a, digit);
-        else if (on_seq(a) && is_note_col(a->col))
-            set_octave(a, digit);
         else if (on_seq(a))
-            type_digit(a, digit);
+            ;
         else if (on_env(a) && a->col == 0 && digit >= 1 && digit <= MIA_CHANNELS) {
             cur_env(a)->track = (unsigned char)(digit - 1);
             a->digits = -1;
@@ -5270,7 +7039,7 @@ static void dispatch(App *a, const KeyIn *k)
             type_digit(a, digit);
         return;
     }
-    if (!shift && !k->ctrl && !k->meta && ch == 'l' && on_seq(a)) {
+    if (!shift && !k->ctrl && !k->meta && ch == 'l' && on_seq(a) && a->visual) {
         toggle_loop(a);
         return;
     }
@@ -5301,10 +7070,6 @@ static void dispatch(App *a, const KeyIn *k)
         goto_page(a, PAGE_CHAIN);
         return;
     }
-    if (shift && a->knob < 0 && on_seq(a) && is_note_col(a->col) && piano_pc(ch) >= 0 && !k->ctrl && !k->meta) {
-        type_letter(a, ch);
-        return;
-    }
     if ((ch == 'h' || ch == 'H') && !shift && !k->ctrl && !k->meta) {
         hold_cell(a);
         return;
@@ -5326,54 +7091,8 @@ static void dispatch(App *a, const KeyIn *k)
         hint(a, a->song.ch[a->ch].hzMode ? "Pitch in Hz" : "Pitch as notes");
         return;
     }
-    if ((ch == 'p' || ch == 'P') && on_seq(a) && shift && !k->ctrl && !k->meta) {
-        int slot;
-
-        slot = place_cmd(a, MIA_CMD_PROB, 100, 1);
-        if (slot >= 0)
-            a->col = COL_CM + slot;
-        a->knob = -1;
-        clamp_cursor(a);
-        hint(a, "Probability");
-        return;
-    }
-    if ((ch == 's' || ch == 'S') && on_seq(a) && !shift && !k->ctrl && !k->meta) {
-        int slot;
-
-        slot = place_cmd(a, MIA_CMD_SWING, 100, 1);
-        if (slot >= 0)
-            a->col = COL_CM + slot;
-        a->knob = -1;
-        clamp_cursor(a);
-        hint(a, "Swing. Option-l is later.");
-        return;
-    }
-    if ((ch == 'd' || ch == 'D') && on_seq(a) && !shift && !k->ctrl && !k->meta) {
-        int slot;
-
-        slot = place_cmd(a, MIA_CMD_SLIDE, 0, 0);
-        if (slot >= 0)
-            a->col = COL_CM + slot;
-        a->knob = -1;
-        clamp_cursor(a);
-        hint(a, "Slide to the next step");
-        return;
-    }
-    if ((ch == 'b' || ch == 'B') && on_seq(a) && !k->shift && !k->ctrl && !k->meta) {
-        int bpm;
-        int slot;
-
-        bpm = (int)(a->clock.tempo_x100 / 100U);
-        if (bpm < 20)
-            bpm = 20;
-        if (bpm > 255)
-            bpm = 255;
-        slot = place_cmd(a, MIA_CMD_BPM, bpm, 1);
-        if (slot >= 0)
-            a->col = COL_CM + slot;
-        a->knob = -1;
-        clamp_cursor(a);
-        hint(a, "BPM. Track 1 wins a tie.");
+    if ((ch == 's' || ch == 'S') && !shift && !k->ctrl && !k->meta && !a->field) {
+        toggle_solo(a);
         return;
     }
     if ((ch == 'o' || ch == 'O') && (on_seq(a) || on_kit(a)) && !shift && !k->ctrl && !k->meta) {
@@ -5384,7 +7103,8 @@ static void dispatch(App *a, const KeyIn *k)
         clear_wav(a);
         return;
     }
-    if ((ch == 'r' || ch == 'R') && shift && !k->ctrl && !k->meta) {
+    if ((ch == 'r' || ch == 'R') && shift && !k->ctrl && !k->meta
+            && !(on_wav(a) && a->row == 4)) {
         cursor_edge(a, 0);
         return;
     }
@@ -5421,19 +7141,19 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (ch == ',') {
-        nudge_master(a, -1);
+        cycle_instrument(a, -1);
         return;
     }
     if (ch == '.') {
-        nudge_master(a, 1);
+        cycle_instrument(a, 1);
         return;
     }
     if (ch == '<') {
-        nudge_master(a, -16);
+        nudge_master(a, -5);
         return;
     }
     if (ch == '>') {
-        nudge_master(a, 16);
+        nudge_master(a, 5);
         return;
     }
     if (ch == ';')
@@ -5453,14 +7173,19 @@ void app_key(App *app, const KeyIn *key)
     int same;
     int undoKey;
     int redoKey;
+    int typingName;
 
     if (app == NULL || key == NULL)
         return;
     pthread_mutex_lock(&app->mu);
+    /* The export file name is text. u and r type there, they do not undo. */
+    typingName = on_wav(app) && app->row == 4;
     undoKey = key->kind == KEYIN_CHAR && (key->ch == 'u' || key->ch == 'U')
-        && !key->shift && !key->ctrl && !key->meta && !app->playKeys;
+        && !key->shift && !key->ctrl && !key->meta && !app->playKeys
+        && !typingName;
     redoKey = key->kind == KEYIN_CHAR && (key->ch == 'r' || key->ch == 'R')
-        && !key->shift && !key->ctrl && !key->meta && !app->playKeys;
+        && !key->shift && !key->ctrl && !key->meta && !app->playKeys
+        && !typingName;
     if (undoKey) {
         hist_undo(app);
         pthread_mutex_unlock(&app->mu);
@@ -5502,7 +7227,7 @@ static void note_text(char *dst, int dstLen, unsigned char note)
     int oct;
 
     if (note == MIA_NOTE_REST) {
-        snprintf(dst, (size_t)dstLen, "rest");
+        snprintf(dst, (size_t)dstLen, "---");
         return;
     }
     if (note == MIA_NOTE_TIE) {
@@ -5545,16 +7270,30 @@ static void p4_text(char *dst, int dstLen, int inst, unsigned char p4)
         snprintf(dst, (size_t)dstLen, "start %d%%", mia_wav_start_percent(p4));
 }
 
+static void dashes(char *dst, int dstLen, int n)
+{
+    int i;
+
+    if (n < 1)
+        n = 1;
+    if (n >= dstLen)
+        n = dstLen - 1;
+    for (i = 0; i < n; i++)
+        dst[i] = '-';
+    dst[n] = 0;
+}
+
 static void format_gate(char *dst, int dstLen, unsigned short b)
 {
-    int ms;
-
-    ms = mia_ms_of_gate(b);
-    if (ms < 0) {
+    if (b == 0) {
+        dashes(dst, dstLen, 4);
+        return;
+    }
+    if (b == MIA_GATE_HOLD) {
         snprintf(dst, (size_t)dstLen, "hold");
         return;
     }
-    snprintf(dst, (size_t)dstLen, "%4d", ms);
+    snprintf(dst, (size_t)dstLen, "%4d", (int)b);
 }
 
 static void cmd_text(char *dst, int dstLen, int kind, int arg)
@@ -5631,22 +7370,34 @@ static void cell_text(App *a, char *dst, int dstLen, int ch, int row, int col)
             snprintf(dst, (size_t)dstLen, "%s", note);
         }
     } else if (col == COL_VL) {
-        snprintf(dst, (size_t)dstLen, "%3d", st->amp);
+        if (st->amp == 0)
+            dashes(dst, (int)dstLen, 3);
+        else
+            snprintf(dst, (size_t)dstLen, "%3d", st->amp);
     } else if (col == COL_PN) {
-        snprintf(dst, (size_t)dstLen, "%3d", st->pan);
+        if (st->pan == 0)
+            dashes(dst, (int)dstLen, 3);
+        else
+            snprintf(dst, (size_t)dstLen, "%3d", st->pan);
     } else if (col == COL_P4) {
-        snprintf(dst, (size_t)dstLen, "%3d", st->p4);
+        if (st->p4 == 0)
+            dashes(dst, (int)dstLen, 3);
+        else
+            snprintf(dst, (size_t)dstLen, "%3d", st->p4);
     } else if (col == COL_AK) {
-        snprintf(dst, (size_t)dstLen, "%4d", mia_ms_of_attack(st->atk));
+        if (mia_ms_of_attack(st->atk) == 0)
+            dashes(dst, (int)dstLen, 4);
+        else
+            snprintf(dst, (size_t)dstLen, "%4d", mia_ms_of_attack(st->atk));
     } else if (col == COL_SU) {
         format_gate(dst, dstLen, st->sus);
     } else if (cm_slot(col) >= 0) {
         cmd_text(dst, dstLen, (int)st->cmd[cm_slot(col)], (int)st->cmdArg[cm_slot(col)]);
     } else if (col == COL_FL) {
         if (st->filt == 1)
-            snprintf(dst, (size_t)dstLen, "LP %5d", st->cut < 20 ? 1000 : (int)st->cut);
+            snprintf(dst, (size_t)dstLen, "LP %5d", (int)st->cut);
         else if (st->filt == 2)
-            snprintf(dst, (size_t)dstLen, "HP %5d", st->cut < 20 ? 1000 : (int)st->cut);
+            snprintf(dst, (size_t)dstLen, "HP %5d", (int)st->cut);
         else
             snprintf(dst, (size_t)dstLen, "off");
     } else {
@@ -5710,9 +7461,9 @@ static void describe(App *a, char *dst, int dstLen)
     else
         snprintf(dur, sizeof dur, "%dms", durMs);
     if (st->filt == 1)
-        snprintf(filt, sizeof filt, "lp %dHz", st->cut < 20 ? 1000 : (int)st->cut);
+        snprintf(filt, sizeof filt, "lp %dHz", (int)st->cut);
     else if (st->filt == 2)
-        snprintf(filt, sizeof filt, "hp %dHz", st->cut < 20 ? 1000 : (int)st->cut);
+        snprintf(filt, sizeof filt, "hp %dHz", (int)st->cut);
     else
         snprintf(filt, sizeof filt, "filter off");
     file[0] = 0;
@@ -5776,6 +7527,8 @@ static const char *dest_name(int dest, int track)
         return "cutoff";
     if (dest == MIA_DEST_LFO)
         return "lfo depth";
+    if (dest == MIA_DEST_LFO_RATE)
+        return "lfo speed";
     return "pitch";
 }
 
@@ -5847,6 +7600,7 @@ static void describe_ins(App *a, char *dst, int dstLen)
     MiaChannel *ch;
     const char *filt;
     const char *side;
+    char pan[8];
     int poly;
     int g;
 
@@ -5865,10 +7619,11 @@ static void describe_ins(App *a, char *dst, int dstLen)
     poly = 1;
     if (g >= 1 && g <= MIA_GROUPS)
         poly = (int)a->song.groupPoly[g - 1];
+    mix_pan_text(pan, (int)sizeof pan, (int)ch->mixPan);
     snprintf(dst, (size_t)dstLen,
-        "track %d  tune %+d  pan %d  %s %dHz  mute %d poly %d  side %s group %d duck %d",
-        a->ch + 1, (int)ch->tune, (int)ch->mixPan, filt,
-        ch->instCut < 20 ? 1000 : (int)ch->instCut,
+        "track %d  tune %+d  pan %s  %s %dHz  mute %d poly %d  side %s group %d duck %d",
+        a->ch + 1, (int)ch->tune, pan, filt,
+        (int)ch->instCut,
         g, poly, side, (int)ch->scGroup, (int)ch->scDepth);
 }
 
@@ -5915,14 +7670,18 @@ static void draw_ins(App *a, Screen *s, int y0, int height)
         else if (i == 1)
             snprintf(val, sizeof val, "%+d", a->digits >= 0 && a->col == 1
                 ? ((ch->tune < 0) ? -show : show) : (int)ch->tune);
-        else if (i == 2)
-            snprintf(val, sizeof val, "%d", a->digits >= 0 && a->col == 2 ? show : (int)ch->mixPan);
+        else if (i == 2) {
+            if (a->digits >= 0 && a->col == 2)
+                mix_pan_typing(val, (int)sizeof val, show, (int)ch->mixPan);
+            else
+                mix_pan_text(val, (int)sizeof val, (int)ch->mixPan);
+        }
         else if (i == 3)
             snprintf(val, sizeof val, "%s",
                 ch->instFilt == 1 ? "low pass" : ch->instFilt == 2 ? "high pass" : "off");
         else if (i == 4)
             snprintf(val, sizeof val, "%d", a->digits >= 0 && a->col == 4 ? show
-                : (ch->instCut < 20 ? 1000 : (int)ch->instCut));
+                : (int)ch->instCut);
         else if (i == 5)
             snprintf(val, sizeof val, "%s",
                 (a->digits >= 0 && a->col == 5) ? "" : (g == 0 ? "off" : ""));
@@ -6020,6 +7779,8 @@ static const char *page_name(const App *a)
         return "MIX";
     if (on_help(a))
         return "HELP";
+    if (on_set(a))
+        return "SET";
     if (on_ins(a))
         return "INS";
     if (on_scene(a))
@@ -6109,14 +7870,54 @@ static void draw_status(App *a, Screen *s, int x, int y, int height)
     row = y + 4;
     put_str(s, x, row, "oct", -1, 0);
     snprintf(line, sizeof line, " %d ", a->keyOct);
-    put_str(s, x + 4, row, line, 0, 3);
-    if (a->playKeys && row < y + height)
-        put_str(s, x + 8, row, "piano", -1, 0);
+    put_str(s, x + 4, row, line, a->knob == 9 ? 0 : -1, a->knob == 9 ? 3 : 0);
     row++;
     if (row >= y + height)
         return;
-    snprintf(line, sizeof line, "BPM %u", a->tempo / 100U);
+    {
+        const char *name;
+
+        name = mia_inst_name(a->song.kit[a->ch].instrument);
+        snprintf(line, sizeof line, "sound %s", name);
+        put_str(s, x, row, line, a->knob == 8 ? 6 : -1, a->knob == 8 ? (int)strlen(name) : 0);
+    }
+    row++;
+    if (row >= y + height)
+        return;
+    {
+        char num[8];
+
+        if (a->knob == 0 && a->digits >= 0)
+            unit_text(num, (int)sizeof num, a->digits);
+        else
+            unit_text(num, (int)sizeof num, unit_of((int)a->song.master));
+        snprintf(line, sizeof line, "vol %s", num);
+    }
+    put_str(s, x, row, line, a->knob == 0 ? 4 : -1, a->knob == 0 ? 4 : 0);
+    row++;
+    if (row >= y + height)
+        return;
+    if (a->knob == 1 && a->digits >= 0)
+        snprintf(line, sizeof line, "BPM %3d", a->digits);
+    else
+        snprintf(line, sizeof line, "BPM %3d", (int)(a->tempo / 100U));
     put_str(s, x, row, line, a->knob == 1 ? 4 : -1, a->knob == 1 ? 3 : 0);
+    row++;
+    if (row >= y + height)
+        return;
+    if (a->knob == 2 && a->digits >= 0)
+        snprintf(line, sizeof line, "slide %4dms", a->digits);
+    else
+        snprintf(line, sizeof line, "slide %4dms", (int)a->song.slideMs);
+    put_str(s, x, row, line, a->knob == 2 ? 6 : -1, a->knob == 2 ? 6 : 0);
+    row++;
+    if (row >= y + height)
+        return;
+    if (a->knob == 3 && a->digits >= 0)
+        snprintf(line, sizeof line, "scene %2d", a->digits);
+    else
+        snprintf(line, sizeof line, "scene %2d", a->scene + 1);
+    put_str(s, x, row, line, a->knob == 3 ? 6 : -1, a->knob == 3 ? 2 : 0);
     row++;
     if (!a->jamOn)
         snprintf(line, sizeof line, "jam OFF");
@@ -6149,6 +7950,18 @@ static void draw_status(App *a, Screen *s, int x, int y, int height)
         put_str(s, x, row++, "D slide", -1, 0);
         put_str(s, x, row++, "B bpm", -1, 0);
     }
+    row += 2;
+    /* A terminal cell is about twice as tall as it is wide, so 8 by 4
+       reads as a square. It sits under the readout instead of inside it. */
+    if (a->playKeys && row + 3 < y + height) {
+        put_str(s, x, row, "        ", 0, 8);
+        row++;
+        put_str(s, x, row, "  Piano ", 0, 8);
+        row++;
+        put_str(s, x, row, "        ", 0, 8);
+        row++;
+        put_str(s, x, row, "        ", 0, 8);
+    }
 }
 
 static void put_str(Screen *s, int x, int y, const char *str, int hx, int hw)
@@ -6176,10 +7989,10 @@ static void follow_play(App *a)
     MiaChannel *ch;
     int heard;
     int play;
+    int top;
     unsigned long step;
-    unsigned long rel;
 
-    if (!a->running || !on_seq(a))
+    if (!a->running || !on_seq(a) || a->field || a->knob >= 0)
         return;
     ch = &a->song.ch[a->ch];
     if (ch->editPat != ch->playPat)
@@ -6190,19 +8003,19 @@ static void follow_play(App *a)
     if (heard > MIA_MAX_ROWS)
         heard = MIA_MAX_ROWS;
     step = mia_step_of(a->mb, ch->divIndex);
-    if (step >= ch->patOrigin)
-        rel = step - ch->patOrigin;
-    else
-        rel = step;
-    play = (int)(rel % (unsigned long)heard);
-    if (a->visible < 1)
+    play = (int)mia_heard_row(ch, step);
+    if (play < 0 || play >= heard)
         return;
-    if (play < a->top)
-        a->top = play;
-    else if (play >= a->top + a->visible)
-        a->top = play - a->visible + 1;
-    if (a->top < 0)
-        a->top = 0;
+    if (!a->followPlay)
+        return;
+    top = play < 16 ? 0 : play - 15;
+    if (a->visible > 0 && play >= top + a->visible)
+        top = play - a->visible + 1;
+    if (a->visible > 0 && top > heard - a->visible)
+        top = heard - a->visible;
+    if (top < 0)
+        top = 0;
+    a->top = top;
 }
 
 static void draw_seq(App *a, Screen *s, int y0, int height)
@@ -6229,19 +8042,41 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
         last = length - 1;
     if (last < a->top)
         last = a->top;
+    char instLabel[48];
+
+    if (a->song.kit[a->ch].instrument == MIA_TABLE)
+        snprintf(instLabel, sizeof instLabel, "table %s",
+            mia_wt_name(a->song.kit[a->ch].wtIndex));
+    else
+        snprintf(instLabel, sizeof instLabel, "%s",
+            mia_inst_name(a->song.kit[a->ch].instrument));
     extra[0] = 0;
     if (ch->nextPat < MIA_PATTERNS && ch->nextPat != ch->playPat)
         snprintf(extra, sizeof extra, "  play %d next %d", (int)ch->playPat + 1, (int)ch->nextPat + 1);
     else if (ch->editPat != ch->playPat)
         snprintf(extra, sizeof extra, "  play %d", (int)ch->playPat + 1);
-    snprintf(title, sizeof title, "channel %d  %s  %s  pat %d%s  %d steps   pitch %s   rows %d-%d",
-        a->ch + 1, mia_inst_name(a->song.kit[a->ch].instrument),
+    snprintf(title, sizeof title, "channel %d  %s  %s  pat %d%s  %d steps   pitch %s   rows %d-%d%s",
+        a->ch + 1, instLabel,
         mia_div_name(ch->divIndex), (int)ch->editPat + 1, extra, length,
-        ch->hzMode ? "Hz" : "notes", a->top, last);
-    put_str(s, 1, y0, title, -1, 0);
-    if (height < 2)
+        ch->hzMode ? "Hz" : "notes", a->top, last,
+        ch->solo ? "  SOLO" : "");
+    {
+        int hx;
+        int hw;
+        const char *name;
+
+        hx = -1;
+        hw = 0;
+        if (a->knob == 8) {
+            name = mia_inst_name(a->song.kit[a->ch].instrument);
+            hx = 11;
+            hw = (int)strlen(name);
+        }
+        put_str(s, 1, y0, title, hx, hw);
+    }
+    if (height < 3)
         return;
-    put_str(s, 5, y0 + 1, kHead, -1, 0);
+    put_str(s, 5, y0 + 2, kHead, -1, 0);
     play = -1;
     if (ch->editPat == ch->playPat) {
         unsigned long step;
@@ -6257,7 +8092,7 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
         if (play < 0 || play >= heard)
             play = -1;
     }
-    y = y0 + 2;
+    y = y0 + 3;
     shown = 0;
     r = a->top;
     while (shown < a->visible && r < MIA_MAX_ROWS && (y - y0) < height) {
@@ -6305,13 +8140,26 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
             }
             if (a->visual && r >= range_lo(a) && r <= range_hi(a)) {
                 hx = 0;
-                hw = 110;
+                hw = 5 + kAt[ICOL - 1] + kW[ICOL - 1];
+            } else if (play == r) {
+                hx = 0;
+                hw = 5 + kAt[ICOL - 1] + kW[ICOL - 1];
             } else if (a->knob < 0 && r == a->row) {
                 hx = 5 + kAt[a->col];
                 hw = kW[a->col];
             }
         }
         put_str(s, 0, y, line, hx, hw);
+        if (play == r && a->knob < 0 && r == a->row && r < length && a->col >= 0 && a->col < ICOL) {
+            int i;
+            int cx;
+            int cw;
+
+            cx = 5 + kAt[a->col];
+            cw = kW[a->col];
+            for (i = 0; i < cw; i++)
+                put_at(s, cx + i, y, line[cx + i], 0);
+        }
         y++;
         r++;
         shown++;
@@ -6402,12 +8250,9 @@ static void describe_env(App *a, char *dst, int dstLen)
 
     env = cur_env(a);
     clamp_env(env);
-    if (env->susMs == MIA_GATE_HOLD)
-        snprintf(sus, sizeof sus, "hold");
-    else
-        snprintf(sus, sizeof sus, "%dms", env->susMs);
+    snprintf(sus, sizeof sus, "%dms", env->relMs);
     snprintf(dst, (size_t)dstLen,
-        "env %d  track %d  attack %dms  sustain %s  depth %d  onto %s",
+        "env %d  track %d  attack %dms  release %s  depth %d  onto %s",
         a->env + 1, env->track + 1, env->atkMs, sus, env->depth,
         dest_name(env->dest, 0));
 }
@@ -6421,7 +8266,7 @@ static void draw_env(App *a, Screen *s, int y0, int height)
     static const int at[5] = {4, 9, 18, 28, 36};
     static const int w[5] = {3, 6, 8, 6, 8};
 
-    put_str(s, 0, y0, "#   tr   attack    sustain   depth  onto", -1, 0);
+    put_str(s, 0, y0, "#   tr   attack    release   depth  onto", -1, 0);
     listH = height - 1;
     if (listH < 1)
         return;
@@ -6451,10 +8296,8 @@ static void draw_env(App *a, Screen *s, int y0, int height)
             snprintf(atk, sizeof atk, "%dms", env->atkMs);
         if (a->digits >= 0 && n == a->env && a->col == 2)
             snprintf(sus, sizeof sus, "%d", a->digits);
-        else if (env->susMs == MIA_GATE_HOLD)
-            snprintf(sus, sizeof sus, "hold");
         else
-            snprintf(sus, sizeof sus, "%dms", env->susMs);
+            snprintf(sus, sizeof sus, "%dms", env->relMs);
         if (a->digits >= 0 && n == a->env && a->col == 3)
             snprintf(depth, sizeof depth, "%d", a->digits);
         else
@@ -6487,27 +8330,28 @@ static void draw_mix(App *a, Screen *s, int y0, int height)
     for (i = 0; i < MIA_CHANNELS && (y - y0) < height; i++) {
         int vol;
         int pan;
+        char panText[8];
         char line[128];
         int hx;
         int hw;
 
         vol = a->song.ch[i].mixVol;
         pan = a->song.ch[i].mixPan;
-        if (a->digits >= 0 && a->row == i) {
-            if (a->col == 1)
-                pan = a->digits;
-            else
-                vol = a->digits;
-        }
-        snprintf(line, sizeof line, "%d   %-6s  %3d   %3d%s",
+        if (a->digits >= 0 && a->row == i && a->col == 1)
+            mix_pan_typing(panText, (int)sizeof panText, a->digits, pan);
+        else
+            mix_pan_text(panText, (int)sizeof panText, pan);
+        if (a->digits >= 0 && a->row == i && a->col != 1)
+            vol = a->digits;
+        snprintf(line, sizeof line, "%d   %-6s  %3d   %-4s%s",
             i + 1, mia_inst_name(a->song.ch[i].instrument),
-            vol, pan, a->song.ch[i].mute ? "  M" : "");
+            vol, panText, a->song.ch[i].mute ? "  M" : "");
         hx = -1;
         hw = 0;
         if (a->row == i) {
             if (a->col == 1) {
                 hx = 18;
-                hw = 3;
+                hw = 4;
             } else {
                 hx = 12;
                 hw = 3;
@@ -6517,7 +8361,7 @@ static void draw_mix(App *a, Screen *s, int y0, int height)
         y++;
     }
     if ((y - y0) < height)
-        put_str(s, 0, y++, "Volume is the channel fader. Pan 128 leaves the step pan alone.", -1, 0);
+        put_str(s, 0, y++, "Volume is the channel fader. Pan 0 is center. L and R are the ends.", -1, 0);
     if ((y - y0) < height)
         put_str(s, 0, y++, "Option-up and option-down change by 1. Option-left and option-right change by 10.", -1, 0);
     if ((y - y0) < height)
@@ -6591,57 +8435,68 @@ static const char *help_line(int i)
 {
     static const char *lines[] = {
         "1 to 8          that track, from any page.",
-        "i up   k down   j left. The right arrow moves right.",
-        "Arrows move too. Shift-up and shift-down move 10 rows.",
+        "i up   k down   j left   l right.",
+        "Shift with i k j l jumps 10. The arrow keys do not move.",
         "shift-r         cursor to the top. shift-b to the bottom.",
-        "l               set a loop on the highlighted rows, or this row.",
-        "                Press l again to clear it. { starts, } ends, | is inside.",
+        "return          on a pattern, edit the cell under the cursor.",
+        "                i and k change it by 1. j and l jump.",
+        "                That jump is an octave, 100 Hz, or 50 ms.",
+        "                Digits type a number. Return again locks it. Escape leaves it.",
+        "p               during that edit, piano mode. A note writes and moves down.",
+        "                r writes a rest, shown as dashes. z and x change octave.",
+        "                Outside an edit, p plays and does not write.",
+        "An empty note is ---. An unused 3-digit value is ---, and 4 digits are ----.",
         "v               highlight lines, like vim. Escape leaves the highlight.",
-        "ctrl-j k l      walk the page map. ctrl-i does too, except on a pattern.",
-        "                On a pattern, ctrl-i inserts a line. g opens the kit.",
+        "l               while highlighting, set the loop to those rows.",
+        "                { starts, } ends, | is inside, * is a one-row loop.",
+        "ctrl-j k l i    walk the page map, including up from a pattern.",
+        "ctrl-arrows     the same walk. They also leave help and settings.",
+        "option-i        insert a blank line under the cursor, on a pattern.",
         "                Kits are the top row. Tracks are the middle row.",
-        "                Scene, chain, help, and wav sit under tracks 1 to 4.",
+        "                Scene, chain, help, set, and wav sit under tracks 1 to 5.",
         "ctrl-1 to 8     those tracks. ctrl-9 scene. ctrl-0 chain.",
         "w LFOs   e envelopes   g the kit. n the chain.",
-        "` help. ctrl-e opens wav export. Return on that page writes the file.",
+        "` help. ~ settings. Escape leaves help and settings.",
+        "                1 to 8 and ctrl-arrows leave them too.",
+        "                Settings turns follow playhead on or off. Return toggles it.",
+        "                While it is on, the page scrolls with the playhead after step 16.",
+        "                The cursor stays where you leave it. The playhead row is highlighted.",
+        "ctrl-e          wav export. On that page, ctrl-e writes the file.",
         "ctrl-O open a project. ctrl-S saves. ctrl-Q quits.",
-        "o               load a sample. In that list, a plays the highlighted file.",
+        "o               load a sample. i and k move. j leaves. l enters. return loads.",
         "",
-        "Shift types a note and a number.",
-        "shift-k         lower the value by 1. shift-l raises it by 1.",
-        "shift-u         down an octave, or 100 Hz, or 10.",
-        "shift-i         up an octave, or 100 Hz, or 10.",
-        "                On a note, shift-u is that jump, so A# has no key yet.",
+        "Enter edits a pattern cell. i j k l and digits change it. Return locks it.",
+        "During that edit, p is piano. Notes write and the cursor moves down.",
+        "r in that piano writes a rest. z and x change the octave.",
         "_ and +        keyboard octave down and up. The white box shows it.",
-        "shift-a s d f g h j    white keys. C D E F G A B.",
-        "shift-w e t y          black keys. C# D# F# G#.",
-        "                A new note uses the keyboard octave.",
-        "shift-digits    type a number. On a note, they set that note's octave.",
-        "option-i k      still change a value by 1. option-j l by 10, or an octave.",
+        "option-k        still lowers a value by 1. option-j l raise or jump it.",
+        "                On a pattern, option-i inserts a line instead.",
         "                On SU and DU, option-j and option-l are 50 ms.",
         "",
-        "p               piano mode. Again turns it off. It does not write the pattern.",
+        "p               piano, once return has opened the cell. Again turns it off.",
         "                a s d f g h j white keys. w e t y u black keys.",
-        "                z and x change the octave. Letters and digits do nothing else.",
+        "                A note writes and the cursor moves to the next step.",
         "",
         "ctrl-c ctrl-v   copy and paste a line. A highlight copies those lines.",
         "ctrl-shift-c    copy the value under the cursor.",
         "ctrl-shift-v    paste that value.",
-        "ctrl-i          insert a blank line under the cursor, on a pattern.",
+        "option-i        insert a blank line under the cursor, on a pattern.",
         "delete          remove the line under the cursor. The rows below move up.",
         "option-c        clear this pattern to 8 empty steps.",
         "option-n        new project. It does not ask to save.",
         "c               copy the highlighted lines, or this line, into the block.",
         "u undo. r redo. One hundred edits are kept.",
         "",
-        "return          down one row. On scenes, launch the scene.",
+        "return          on a pattern, edit the cell. Enter again locks the value.",
+        "                On scenes, return launches the scene.",
         "tab             next track. Shift-tab goes back. On the LFO page, next LFO.",
         "[ ]             division. On LFO and envelope, changes the column.",
         "- =             remove or add a row. _ and + are the keyboard octave.",
         "0  9            previous and next pattern. While running, it waits for the loop.",
         "ctrl-option-i   up 10 steps. ctrl-option-k is down 10.",
         "",
-        "shift-p         probability. s swing. d slide. b a BPM command.",
+        "s               solo this track. Press s again to unsolo it.",
+        "                On a command cell, while editing, p s d b set the command.",
         "                The right panel lists these while the cursor is on C1 C2 or C3.",
         "f               low pass, high pass, or off. Shift-digits set the cutoff.",
         "h               hold. On SU there is no fade. On DU the key stays down.",
@@ -6650,14 +8505,20 @@ static const char *help_line(int i)
         "x               clear the sample, when piano mode is off.",
         "o               open the sample list, on a track or a kit.",
         "",
-        ", .  < >        master volume by 1, or by 16.",
+        ", .             previous and next instrument. table is the wavetable.",
+        "                On a kit, return on shape opens the cycle list.",
+        "                Choir and string cycles are at the top.",
+        "                The chorus is six taps. Delay, depth, and speed move them.",
+        "                Mix is dry to wet. Feedback recirculates. Width is mono to stereo.",
+        "< >             master volume by 0.05. It runs from 0.00 to 1.00.",
         "; '  : \"        slide by 10 ms, or by 1 ms.",
         "space           pause, or continue from the marked step. The marker stays.",
         "ctrl-space      play from the cursor. If it is running, jump there.",
         "shift-space     play from the first step. If it is running, jump there.",
         "",
-        "Up from the first row reaches volume, tempo, slide, and scene.",
-        "Keep going for meter, nudge, and jam sync. Return on jam turns it on.",
+        "l from the last column enters the side panel. j comes back.",
+        "i and k move through octave, sound, volume, tempo, slide, and scene.",
+        "They stop at the ends. option-i and option-k change the value.",
         "The right panel shows the octave, BPM, jam, meter, nudge, and transport.",
         "It is there on a track, a scene, a chain, and a kit. The terminal needs 120 columns.",
         "While Jam Sync says SYNC, it owns tempo, meter, and start.",
@@ -6673,16 +8534,24 @@ static const char *help_line(int i)
         "",
         "Each track has 16 patterns. The title at the top is the one you are editing.",
         "While it runs, the next pattern starts at row 0 when this loop ends.",
-        "A loop you set with l repeats those rows and does not advance the queue.",
+        "A loop set with v then l repeats those rows and does not advance the queue.",
         "While it is stopped, the pattern changes now.",
         "The playhead stays on that step when you pause. Space continues there.",
         "",
         "ctrl-9 scene. 16 rows, one pattern number per track.",
-        "j and l move. shift-k and shift-l change by 1. shift-u and shift-i by 10.",
+        "j and l move. Shift with them jumps 10. return edits the number.",
         "Return queues that scene. Each track still waits for its own loop.",
         "A fresh song puts pattern N on every track of scene N.",
         "",
         "g is the kit. It holds a sound, tune, voices, ADSR, and a sample.",
+        "A wav has a root key. That note plays the file at its recorded speed.",
+        "Loop start and loop end are percents of the file. The loop is off until the end is later.",
+        "Crossfade blends the loop join, in milliseconds. 0 is a hard jump.",
+        "l opens the chorus and delay beside the list. j comes back.",
+        "Chorus can sit on any sound. Turn it on, then set delay, depth, speed, mix, feedback, and width.",
+        "The delay repeats once. Feedback adds more echoes. Time is 2 to 1000 ms.",
+        "Delay mix in the middle is the sound and the echo together. Full mix is the echo only.",
+        "A signal on the left comes back on the right. Feedback ping-pongs from that spot.",
         "n is the chain. Each line plays a pattern for some loops, then the next line.",
         "Times 0 ends the list and it returns to line 1.",
         "",
@@ -6693,7 +8562,10 @@ static const char *help_line(int i)
         "Option-i j k l still edit the field under the cursor.",
         "1 to 8 still leaves for that track.",
         "Tune is semitones, -48 to 48.",
-        "Filter is off, low pass, or high pass, plus a cutoff. The step FL column wins when it is on.",
+        "Channel pan is -255 to 255. 0 is the center. L is full left and R is full right.",
+        "The wav or table box sits beside the list. Chorus is stacked on delay to its right.",
+        "That box follows the current sound. A wav box names the loaded sample.",
+        "Filter is off, low pass, or high pass. Cutoff 0 is closed and 22050 is open.",
         "Mute group 0 is off. Groups 1 to 8 share a polyphony, default 1, at most 8.",
         "A new note in the group cuts the oldest other voices until the count fits.",
         "Side chain: off, master, or slave, plus a group and a duck.",
@@ -6701,17 +8573,20 @@ static const char *help_line(int i)
         "255 is silence. 0 does not duck.",
         "",
         "w has the kit LFOs. Depth 0 is off.",
-        "e has the kit envelopes. Attack rises, sustain is the fade after the key.",
-        "Depth 0 is off. Onto is pitch, volume, pan, p4, or cutoff.",
+        "e has the kit envelopes. Each one is attack, decay, sustain, and release.",
+        "Depth 0 is off. It scales volume, pitch, pan, cutoff, or one LFO.",
+        "The LFO number shows only when the destination is that LFO's depth or speed.",
         "Rate is milliseconds, or bars. Also 1/8, 1/16, 1/32, and 1/64.",
-        "shift-k and shift-l change a value by 1. shift-u and shift-i change it by 10.",
+        "i and k move. Shift with i and k jumps 10.",
         "On LFO and envelope, the track number also needs shift or option. Plain 1-8 leaves.",
         "",
         "noise           P4 0 is 2 s. 255 is 1 ms. G9 holds one sample.",
         "pan             0 is the left ear, 128 is both, 255 is the right ear.",
-        "wav exports the current scene. Scene, loops, and tail are the settings.",
-        "Loops is how many times the longest pattern plays. Tail is the release, in seconds.",
-        "The last row is the file name. Return writes 16-bit stereo at 44100 Hz.",
+        "wav exports the current scene. Return edits scene, loops, tail, and the file.",
+        "Return on the folder opens a browser, the same way saving a project does.",
+        "Return on this folder uses it. ctrl-e writes 16-bit stereo at 44100 Hz.",
+        "The export folder and file stay with the project. Save remembers the project file.",
+        "The export folder opens with return. The file name still takes letters and digits.",
         "A pattern can be 256 steps. The window follows the cursor.",
         "Up and down scroll this list.",
         NULL
@@ -6720,6 +8595,19 @@ static const char *help_line(int i)
     if (i < 0)
         return NULL;
     return lines[i];
+}
+
+static void draw_set(App *a, Screen *s, int y0, int height)
+{
+    char line[80];
+    int hw;
+
+    (void)height;
+    put_str(s, 1, y0, "Project Settings", -1, 0);
+    snprintf(line, sizeof line, "Follow playhead    %s", a->followPlay ? "on" : "off");
+    hw = a->followPlay ? 2 : 3;
+    put_str(s, 1, y0 + 2, line, 19, hw);
+    put_str(s, 1, y0 + 4, "Press escape to close this page.", -1, 0);
 }
 
 static void draw_help(App *a, Screen *s, int y0, int height)
@@ -6753,19 +8641,20 @@ static void draw_pick(App *a, Screen *s, int y0, int height)
         snprintf(line, sizeof line, "Save   %s", a->pick.dir);
     else if (a->pick.mode == PICK_WAV)
         snprintf(line, sizeof line, "Load wav   %s", a->pick.dir);
+    else if (a->pick.mode == PICK_DIR)
+        snprintf(line, sizeof line, "Export folder   %s", a->pick.dir);
     else
         snprintf(line, sizeof line, "Open   %s", a->pick.dir);
-    if (a->pick.mode != PICK_SAVE && a->pick.text[0] != 0) {
-        size_t used;
-
-        used = strlen(line);
-        snprintf(line + used, sizeof line - used, "   filter %s", a->pick.text);
-    }
     put_str(s, 0, y0, line, -1, 0);
     y = y0 + 1;
     if (a->pick.mode == PICK_SAVE && (y - y0) < height) {
         snprintf(line, sizeof line, "name   %s", a->pick.text);
         put_str(s, 0, y, line, a->pick.focusName ? 7 : -1, a->pick.focusName ? (int)strlen(a->pick.text) : 0);
+        y++;
+    }
+    if (a->pick.mode == PICK_DIR && (y - y0) < height) {
+        snprintf(line, sizeof line, "this folder");
+        put_str(s, 0, y, line, a->pick.focusName ? 0 : -1, a->pick.focusName ? 11 : 0);
         y++;
     }
     listH = height - (y - y0);
@@ -6795,9 +8684,9 @@ static void layout(App *a, const Screen *s)
     int vis;
 
     h = s->rows - 5;
-    if (h < 3)
-        h = 3;
-    vis = h - 2;
+    if (h < 4)
+        h = 4;
+    vis = h - 3;
     if (vis < 1)
         vis = 1;
     if (vis > 48)
@@ -6805,6 +8694,213 @@ static void layout(App *a, const Screen *s)
     a->visible = vis;
     if (on_seq(a))
         reveal(a);
+}
+
+static void fx_text(char *dst, int n, const App *a, int row)
+{
+    const MiaKit *kit;
+
+    kit = &a->song.kit[a->kit];
+    if (a->digits >= 0 && a->kitRow == row) {
+        snprintf(dst, (size_t)n, "%d", a->digits);
+        return;
+    }
+    if (row == KIT_CHO)
+        snprintf(dst, (size_t)n, "%s", kit->choOn ? "on" : "off");
+    else if (row == KIT_DELAY)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choDelay);
+    else if (row == KIT_DEPTH)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choDepth);
+    else if (row == KIT_SPEED)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choSpeed);
+    else if (row == KIT_MIX)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choMix);
+    else if (row == KIT_FB)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choFb);
+    else if (row == KIT_WIDTH)
+        snprintf(dst, (size_t)n, "%d", (int)kit->choWidth);
+    else if (row == KIT_DLY)
+        snprintf(dst, (size_t)n, "%s", kit->dlyOn ? "on" : "off");
+    else if (row == KIT_DLY_MS)
+        snprintf(dst, (size_t)n, "%d ms", (int)kit->dlyMs);
+    else if (row == KIT_DLY_FB)
+        snprintf(dst, (size_t)n, "%d", (int)kit->dlyFb);
+    else
+        snprintf(dst, (size_t)n, "%d", (int)kit->dlyMix);
+}
+
+static void draw_side_box(App *a, Screen *s, int x, int y0, int height,
+    const char *edge, const int *rows, const char **names, int n)
+{
+    char line[24];
+    char val[16];
+    int i;
+    int y;
+
+    y = y0;
+    if (y < y0 + height)
+        put_str(s, x, y, edge, -1, 0);
+    y++;
+    for (i = 0; i < n; i++) {
+        fx_text(val, (int)sizeof val, a, rows[i]);
+        snprintf(line, sizeof line, "| %-8s %7s |", names[i], val);
+        if (y < y0 + height)
+            put_str(s, x, y, line, a->kitRow == rows[i] ? 11 : -1,
+                a->kitRow == rows[i] ? 7 : 0);
+        y++;
+    }
+    if (y < y0 + height)
+        put_str(s, x, y, "+------------------+", -1, 0);
+}
+
+static void draw_fx(App *a, Screen *s, int x, int y0, int height)
+{
+    static const int chorusRow[7] = {
+        KIT_CHO, KIT_DELAY, KIT_DEPTH, KIT_SPEED, KIT_MIX, KIT_FB, KIT_WIDTH
+    };
+    static const char *chorusName[7] = {
+        "on", "delay", "depth", "speed", "mix", "feedback", "width"
+    };
+    static const int delayRow[4] = {
+        KIT_DLY, KIT_DLY_MS, KIT_DLY_FB, KIT_DLY_MIX
+    };
+    static const char *delayName[4] = {
+        "on", "time", "feedback", "mix"
+    };
+
+    if (height < 1 || a->kit < 0 || a->kit >= MIA_KITS)
+        return;
+    draw_side_box(a, s, x, y0, height, "+-- chorus --------+",
+        chorusRow, chorusName, 7);
+    draw_side_box(a, s, x, y0 + 10, height - 10, "+-- delay ---------+",
+        delayRow, delayName, 4);
+}
+
+static void box_edge(char *dst, const char *title)
+{
+    int i;
+    int t;
+
+    dst[0] = '+';
+    if (title == NULL || title[0] == 0) {
+        for (i = 1; i < 39; i++)
+            dst[i] = '-';
+        dst[39] = '+';
+        dst[40] = 0;
+        return;
+    }
+    dst[1] = '-';
+    dst[2] = '-';
+    dst[3] = ' ';
+    t = 0;
+    while (title[t] != 0 && t < 32) {
+        dst[4 + t] = title[t];
+        t++;
+    }
+    dst[4 + t] = ' ';
+    t++;
+    for (i = 4 + t; i < 39; i++)
+        dst[i] = '-';
+    dst[39] = '+';
+    dst[40] = 0;
+}
+
+static void box_row(char *dst, const char *label, const char *val)
+{
+    char shown[28];
+    int i;
+
+    for (i = 0; i < 27 && val[i] != 0; i++)
+        shown[i] = val[i];
+    shown[i] = 0;
+    snprintf(dst, 48, "| %-8s %-27s |", label, shown);
+}
+
+static const char *loaded_sample(const App *a, const MiaKit *kit)
+{
+    if (kit->sample != NULL && kit->fileName[0] != 0)
+        return kit->fileName;
+    if (a->kit >= 0 && a->kit < MIA_CHANNELS) {
+        const MiaChannel *ch;
+
+        ch = &a->song.ch[a->kit];
+        if (ch->sample != NULL && ch->fileName[0] != 0)
+            return ch->fileName;
+    }
+    return "none";
+}
+
+static void draw_machine(App *a, Screen *s, int x, int y0, int height)
+{
+    MiaKit *kit;
+    char line[48];
+    char val[40];
+    int inst;
+    int y;
+    int i;
+    int n;
+    int row;
+    const char *label;
+
+    if (height < 3 || a->kit < 0 || a->kit >= MIA_KITS)
+        return;
+    kit = &a->song.kit[a->kit];
+    inst = (int)kit->instrument;
+    n = machine_len(inst);
+    if (n < 1)
+        return;
+    y = y0;
+    box_edge(line, mia_inst_name(inst));
+    if (y < y0 + height)
+        put_str(s, x, y, line, -1, 0);
+    y++;
+    if (inst == MIA_WAV) {
+        box_row(line, "sample", loaded_sample(a, kit));
+        if (y < y0 + height)
+            put_str(s, x, y, line, -1, 0);
+        y++;
+    }
+    for (i = 0; i < n && y < y0 + height; i++) {
+        row = machine_from_index(inst, i);
+        label = "";
+        val[0] = 0;
+        if (row == KIT_ROOT) {
+            label = "root";
+            note_text(val, (int)sizeof val, kit->wavRoot ? kit->wavRoot : 60);
+        } else if (row == KIT_LOOP0) {
+            label = "start";
+            snprintf(val, sizeof val, "%d.%02d%%",
+                (int)kit->wavLoopLo / 100, (int)kit->wavLoopLo % 100);
+        } else if (row == KIT_LOOP1) {
+            label = "end";
+            if (kit->wavLoopHi <= kit->wavLoopLo)
+                snprintf(val, sizeof val, "off");
+            else
+                snprintf(val, sizeof val, "%d.%02d%%",
+                    (int)kit->wavLoopHi / 100, (int)kit->wavLoopHi % 100);
+        } else if (row == KIT_FADE) {
+            label = "fade";
+            snprintf(val, sizeof val, "%d ms", (int)kit->wavFade);
+        } else if (row == KIT_SHAPE) {
+            label = "shape";
+            snprintf(val, sizeof val, "%s", mia_wt_name(kit->wtIndex));
+        }
+        box_row(line, label, val);
+        if (y < y0 + height) {
+            int hw;
+
+            hw = (int)strlen(val);
+            if (hw > 27)
+                hw = 27;
+            put_str(s, x, y, line, a->kitRow == row ? 11 : -1,
+                a->kitRow == row ? hw : 0);
+        }
+        y++;
+    }
+    if (y < y0 + height) {
+        box_edge(line, NULL);
+        put_str(s, x, y, line, -1, 0);
+    }
 }
 
 static void draw_kit(App *a, Screen *s, int y0, int height)
@@ -6824,55 +8920,142 @@ static void draw_kit(App *a, Screen *s, int y0, int height)
     ch = kit_channel(a);
     g = (int)ch->muteGroup;
     poly = (g >= 1 && g <= 8) ? (int)a->song.groupPoly[g - 1] : 0;
-    snprintf(line, sizeof line, "kit %d    12 LFOs    2 envelopes", a->kit + 1);
-    put_str(s, 0, y0, line, -1, 0);
+    if (a->kitRow < 0 && a->digits >= 0)
+        snprintf(line, sizeof line, "kit %d", a->digits);
+    else
+        snprintf(line, sizeof line, "kit %d", a->kit + 1);
+    if (a->kitRow < 0) {
+        int kn;
+
+        kn = (a->digits >= 0) ? a->digits : a->kit + 1;
+        put_str(s, 0, y0, line, 4, kn >= 10 ? 2 : 1);
+    } else
+        put_str(s, 0, y0, line, -1, 0);
     if (height < 2)
         return;
-    top = a->kitRow - (height - 3);
-    if (top < 0)
+    if (kit_machine(a->kitRow) && machine_index(kit_inst(a), a->kitRow) < 0)
+        a->kitRow = 0;
+    if (a->kitRow < 0 || kit_fx(a->kitRow) || kit_machine(a->kitRow))
         top = 0;
-    if (a->kitRow < top)
-        top = a->kitRow;
-    y = y0 + 1;
+    else {
+        int yUsed;
+
+        top = 0;
+        /* Blank lines between groups take a row, so keep the cursor on screen.
+           Chorus, delay, and the machine box are drawn beside this list. */
+        for (;;) {
+            int r;
+
+            yUsed = 2;
+            for (r = top; r < a->kitRow; r++) {
+                if (kit_fx(r) || kit_machine(r))
+                    continue;
+                if (r == KIT_LFO0 || r == KIT_ENV0)
+                    yUsed++;
+                yUsed++;
+            }
+            if (yUsed < height || top >= a->kitRow)
+                break;
+            top++;
+        }
+    }
+    y = y0 + 2;
     for (row = top; row < KIT_ROWS && (y - y0) < height; row++) {
         int on;
         int hx;
+        int hw;
 
+        if (kit_fx(row) || kit_machine(row))
+            continue;
+        if ((row == KIT_LFO0 || row == KIT_ENV0) && (y - y0) + 1 < height) {
+            y++;
+            if ((y - y0) >= height)
+                break;
+        }
         on = row == a->kitRow;
-        hx = 0;
-        if (row == 0)
-            snprintf(line, sizeof line, "sound       %s", mia_inst_name(kit->instrument));
-        else if (row == 1)
+        hx = 12;
+        hw = 8;
+        if (row == 0) {
+            if (kit->instrument == MIA_TABLE)
+                snprintf(line, sizeof line, "sound       table  %s", mia_wt_name(kit->wtIndex));
+            else
+                snprintf(line, sizeof line, "sound       %s", mia_inst_name(kit->instrument));
+        } else if (row == KIT_SHAPE)
+            snprintf(line, sizeof line, "shape       %s", mia_wt_name(kit->wtIndex));
+        else if (row == KIT_DELAY)
+            snprintf(line, sizeof line, "delay       %d", (int)kit->choDelay);
+        else if (row == KIT_DEPTH)
+            snprintf(line, sizeof line, "depth       %d", (int)kit->choDepth);
+        else if (row == KIT_SPEED)
+            snprintf(line, sizeof line, "speed       %d", (int)kit->choSpeed);
+        else if (row == KIT_MIX)
+            snprintf(line, sizeof line, "mix         %d", (int)kit->choMix);
+        else if (row == KIT_FB)
+            snprintf(line, sizeof line, "feedback    %d", (int)kit->choFb);
+        else if (row == KIT_WIDTH)
+            snprintf(line, sizeof line, "width       %d", (int)kit->choWidth);
+        else if (row == 1) {
+            char num[8];
+
+            if (a->digits >= 0 && on)
+                unit_text(num, (int)sizeof num, a->digits);
+            else
+                unit_text(num, (int)sizeof num, unit_of((int)ch->mixVol));
+            snprintf(line, sizeof line, "amplitude   %s", num);
+        } else if (row == 2)
             snprintf(line, sizeof line, "tune        %+d", (int)kit->tune);
-        else if (row == 2)
-            snprintf(line, sizeof line, "pan         %+d", (int)ch->mixPan);
-        else if (row == 3)
+        else if (row == 3) {
+            char num[8];
+
+            if (a->digits >= 0 && on)
+                mix_pan_typing(num, (int)sizeof num, a->digits, (int)ch->mixPan);
+            else
+                mix_pan_text(num, (int)sizeof num, (int)ch->mixPan);
+            snprintf(line, sizeof line, "pan         %s", num);
+        }
+        else if (row == 4)
             snprintf(line, sizeof line, "filter      %s",
                 kit->filt == 1 ? "low pass" : kit->filt == 2 ? "high pass" : "off");
-        else if (row == 4)
-            snprintf(line, sizeof line, "cutoff      %d", kit->cut < 20 ? 1000 : (int)kit->cut);
         else if (row == 5)
-            snprintf(line, sizeof line, "mute group  %s", g == 0 ? "off" : "");
+            snprintf(line, sizeof line, "cutoff      %d", (int)kit->cut);
         else if (row == 6)
-            snprintf(line, sizeof line, "polyphony   %d", poly);
+            snprintf(line, sizeof line, "mute group  %s", g == 0 ? "off" : "");
         else if (row == 7)
+            snprintf(line, sizeof line, "polyphony   %d", poly);
+        else if (row == 8)
             snprintf(line, sizeof line, "side chain  %s",
                 ch->scRole == MIA_SC_MASTER ? "master"
                 : ch->scRole == MIA_SC_SLAVE ? "slave" : "off");
-        else if (row == 8)
-            snprintf(line, sizeof line, "side group  %s", ch->scGroup == 0 ? "off" : "");
         else if (row == 9)
-            snprintf(line, sizeof line, "duck        %d", (int)ch->scDepth);
+            snprintf(line, sizeof line, "side group  %s", ch->scGroup == 0 ? "off" : "");
         else if (row == 10)
-            snprintf(line, sizeof line, "voices      %d", kit->voices < 1 ? 1 : (int)kit->voices);
+            snprintf(line, sizeof line, "duck        %d", (int)ch->scDepth);
         else if (row == 11)
-            snprintf(line, sizeof line, "attack      %d", (int)kit->adsrA);
+            snprintf(line, sizeof line, "voices      %d", kit->voices < 1 ? 1 : (int)kit->voices);
         else if (row == 12)
-            snprintf(line, sizeof line, "decay       %d", (int)kit->adsrD);
+            snprintf(line, sizeof line, "attack      %d", (int)kit->adsrA);
         else if (row == 13)
-            snprintf(line, sizeof line, "sustain     %d", (int)kit->adsrS);
+            snprintf(line, sizeof line, "decay       %d", (int)kit->adsrD);
         else if (row == 14)
+            snprintf(line, sizeof line, "sustain     %d", (int)kit->adsrS);
+        else if (row == 15)
             snprintf(line, sizeof line, "release     %d", (int)kit->adsrR);
+        else if (row == KIT_ROOT) {
+            char note[8];
+
+            note_text(note, (int)sizeof note, kit->wavRoot ? kit->wavRoot : 60);
+            snprintf(line, sizeof line, "root        %s", note);
+        } else if (row == KIT_LOOP0)
+            snprintf(line, sizeof line, "loop start  %d.%02d%%",
+                (int)kit->wavLoopLo / 100, (int)kit->wavLoopLo % 100);
+        else if (row == KIT_LOOP1) {
+            if (kit->wavLoopHi <= kit->wavLoopLo)
+                snprintf(line, sizeof line, "loop end    off");
+            else
+                snprintf(line, sizeof line, "loop end    %d.%02d%%",
+                    (int)kit->wavLoopHi / 100, (int)kit->wavLoopHi % 100);
+        } else if (row == KIT_FADE)
+            snprintf(line, sizeof line, "crossfade   %d ms", (int)kit->wavFade);
         else if (row < KIT_ENV0) {
             MiaLfo *lfo;
             char rate[24];
@@ -6901,66 +9084,140 @@ static void draw_kit(App *a, Screen *s, int y0, int height)
 
             ei = row - KIT_ENV0;
             env = &kit->env[ei];
-            snprintf(line, sizeof line, "ENV %d   %-9s %3d  attack %-5d hold %-5d  lfo %d",
+            snprintf(line, sizeof line,
+                "ENV %d  %-9s depth %3d  A %5d  D %5d  S %3d  R %5d",
                 ei + 1, dest_name(env->dest, 0), (int)env->depth,
-                (int)env->atkMs, (int)env->susMs, (int)kit->envLfo[ei] + 1);
+                (int)env->atkMs, (int)env->decMs, (int)env->susLvl, (int)env->relMs);
+            if (env_aims_lfo(env->dest)) {
+                int n;
+
+                n = (int)strlen(line);
+                snprintf(line + n, sizeof line - (size_t)n, "  lfo %d",
+                    (int)kit->envLfo[ei] + 1);
+            }
             if (on) {
-                if (a->kitCol <= 0)
-                    hx = 8;
-                else if (a->kitCol == 1)
-                    hx = 18;
-                else if (a->kitCol == 2)
-                    hx = 29;
-                else if (a->kitCol == 3)
-                    hx = 41;
-                else
-                    hx = 52;
+                if (a->kitCol <= 0) {
+                    hx = 7;
+                    hw = 9;
+                } else if (a->kitCol == 1) {
+                    hx = 23;
+                    hw = 3;
+                } else if (a->kitCol == 2) {
+                    hx = 30;
+                    hw = 5;
+                } else if (a->kitCol == 3) {
+                    hx = 39;
+                    hw = 5;
+                } else if (a->kitCol == 4) {
+                    hx = 48;
+                    hw = 3;
+                } else if (a->kitCol == 5) {
+                    hx = 55;
+                    hw = 5;
+                } else if (env_aims_lfo(env->dest)) {
+                    hx = 66;
+                    hw = 2;
+                } else {
+                    hx = 7;
+                    hw = 9;
+                }
             }
         }
-        if (row == 5 && g >= 1) {
+        if (row == 6 && g >= 1) {
             int n;
 
             n = (int)strlen(line);
             snprintf(line + n, sizeof line - (size_t)n, "%d", g);
         }
-        if (row == 8 && ch->scGroup >= 1) {
+        if (row == 9 && ch->scGroup >= 1) {
             int n;
 
             n = (int)strlen(line);
             snprintf(line + n, sizeof line - (size_t)n, "%d", (int)ch->scGroup);
         }
-        put_str(s, 0, y, line, on ? hx : -1, on ? 8 : 0);
+        if (a->digits >= 0 && on && row < KIT_LFO0
+                && row != 0 && row != 1 && row != 4 && row != 8) {
+            char num[16];
+            int i;
+
+            snprintf(num, sizeof num, "%d", a->digits);
+            for (i = 0; num[i] != 0 && 12 + i < (int)sizeof line - 1; i++)
+                line[12 + i] = num[i];
+            line[12 + i] = 0;
+        }
+        if (row < KIT_LFO0) {
+            hw = (int)strlen(line) - hx;
+            if (hw < 1)
+                hw = 1;
+        }
+        if ((int)strlen(line) > KIT_LIST_W)
+            line[KIT_LIST_W] = 0;
+        if (on && hx + hw > KIT_LIST_W)
+            hw = KIT_LIST_W - hx;
+        if (on && hw < 1)
+            hw = 1;
+        put_str(s, 0, y, line, on ? hx : -1, on ? hw : 0);
         y++;
     }
+    draw_machine(a, s, KIT_LIST_W, y0 + 2, height - 2);
+    if (machine_box_lines((int)kit->instrument) > 0)
+        draw_fx(a, s, KIT_LIST_W + 40, y0 + 2, height - 2);
+    else
+        draw_fx(a, s, KIT_LIST_W, y0 + 2, height - 2);
 }
 
 static void draw_wav(App *a, Screen *s, int y0, int height)
 {
-    char line[80];
+    char line[PATH_MAX + 32];
+    char shown[48];
     long frames;
     long seconds;
     int y;
-    const char *label[4];
-    char val[48];
+    const char *label[5];
+    const char *val;
+    char num[16];
     int i;
+    const char *dir;
 
     if (height < 1)
         return;
     label[0] = "scene";
     label[1] = "loops";
     label[2] = "tail";
-    label[3] = "file";
+    label[3] = "dir";
+    label[4] = "file";
     put_str(s, 0, y0, "export the scene to a wav", -1, 0);
     y = y0 + 2;
-    for (i = 0; i < 4 && (y - y0) < height; i++) {
-        if (i == 0)
-            snprintf(val, sizeof val, "%d", a->wavScene + 1);
-        else if (i == 1)
-            snprintf(val, sizeof val, "%d", a->wavLoops);
-        else if (i == 2)
-            snprintf(val, sizeof val, "%d s", a->wavTail);
-        else
-            snprintf(val, sizeof val, "%s", a->wavName[0] ? a->wavName : "scene.wav");
+    for (i = 0; i < 5 && (y - y0) < height; i++) {
+        if (i == 0) {
+            if (a->digits >= 0 && a->row == 0)
+                snprintf(num, sizeof num, "%d", a->digits);
+            else
+                snprintf(num, sizeof num, "%d", a->wavScene + 1);
+            val = num;
+        } else if (i == 1) {
+            if (a->digits >= 0 && a->row == 1)
+                snprintf(num, sizeof num, "%d", a->digits);
+            else
+                snprintf(num, sizeof num, "%d", a->wavLoops);
+            val = num;
+        } else if (i == 2) {
+            if (a->digits >= 0 && a->row == 2)
+                snprintf(num, sizeof num, "%d", a->digits);
+            else
+                snprintf(num, sizeof num, "%d s", a->wavTail);
+            val = num;
+        } else if (i == 3) {
+            dir = a->wavDir[0] ? a->wavDir : ".";
+            if (strlen(dir) > 40)
+                snprintf(shown, sizeof shown, "...%s", dir + strlen(dir) - 37);
+            else
+                snprintf(shown, sizeof shown, "%s", dir);
+            val = shown;
+        } else {
+            snprintf(shown, sizeof shown, "%s", a->wavName[0] ? a->wavName : "scene.wav");
+            val = shown;
+        }
         snprintf(line, sizeof line, "%-8s %s", label[i], val);
         put_str(s, 0, y, line, i == a->row ? 9 : -1, i == a->row ? (int)strlen(val) : 0);
         y++;
@@ -6973,8 +9230,14 @@ static void draw_wav(App *a, Screen *s, int y0, int height)
         put_str(s, 0, y, line, -1, 0);
         y++;
     }
-    if (y - y0 < height)
-        put_str(s, 0, y, "return writes the file", -1, 0);
+    if (y - y0 < height) {
+        put_str(s, 0, y, "return edits   return on the folder chooses it   ctrl-e writes", -1, 0);
+        y++;
+    }
+    if (a->wavPct >= 0 && (y - y0) < height) {
+        snprintf(line, sizeof line, "writing %d%%", a->wavPct);
+        put_str(s, 0, y, line, -1, 0);
+    }
 }
 
 static void draw_chain(App *a, Screen *s, int y0, int height)
@@ -7022,6 +9285,11 @@ void app_draw(App *app, Screen *screen)
     screen_clear(screen);
     refresh_clock(app);
     layout(app, screen);
+    if (on_help(app)) {
+        put_str(screen, 1, 0, "Press escape to leave.", -1, 0);
+        draw_help(app, screen, 1, screen->rows - 1);
+        return;
+    }
     mia_bar_beat(app->mb, app->meter, &bar, &beat);
     if (app->sync)
         snprintf(line, sizeof line,
@@ -7040,30 +9308,6 @@ void app_draw(App *app, Screen *screen)
         snprintf(line + n, sizeof line - n, "   SOUND %d", app->soundErr);
     }
     put_str(screen, 1, 0, line, -1, 0);
-    {
-        int hx;
-        int hw;
-
-        snprintf(line, sizeof line, "vol %3d   bpm %3d   slide %4dms   scene %2d",
-            app->song.master, (int)(app->tempo / 100U), (int)app->song.slideMs,
-            app->scene + 1);
-        hx = -1;
-        hw = 0;
-        if (app->knob == 0) {
-            hx = 4;
-            hw = 3;
-        } else if (app->knob == 1) {
-            hx = 14;
-            hw = 3;
-        } else if (app->knob == 2) {
-            hx = 26;
-            hw = 4;
-        } else if (app->knob == 3) {
-            hx = 41;
-            hw = 2;
-        }
-        put_str(screen, 1, 1, line, hx, hw);
-    }
 
     yDesc = screen->rows - 3;
     yHint = screen->rows - 2;
@@ -7072,10 +9316,14 @@ void app_draw(App *app, Screen *screen)
     height = yDesc - y0;
     if (height < 1)
         height = 1;
-    if (app->pick.on)
+    if (app->wtOn)
+        draw_wt(app, screen, y0, height);
+    else if (app->pick.on)
         draw_pick(app, screen, y0, height);
     else if (on_help(app))
         draw_help(app, screen, y0, height);
+    else if (on_set(app))
+        draw_set(app, screen, y0, height);
     else if (on_env(app))
         draw_env(app, screen, y0, height);
     else if (on_lfo(app))
@@ -7101,14 +9349,17 @@ void app_draw(App *app, Screen *screen)
         draw_status(app, screen, screen->cols - 22, y0, yDesc - y0);
 
     if (yDesc > 1) {
-        if (on_env(app))
+        if (app->wtOn)
+            snprintf(line, sizeof line, "delay, depth, and speed move the taps. mix, feedback, and width shape them.");
+        else if (on_env(app))
             describe_env(app, line, (int)sizeof line);
         else if (on_lfo(app))
             describe_lfo(app, line, (int)sizeof line);
         else if (on_ins(app))
             describe_ins(app, line, (int)sizeof line);
         else if (on_kit(app))
-            snprintf(line, sizeof line, "kit %d  option-ijkl edits it. o loads a sample. x clears it.",
+            snprintf(line, sizeof line,
+                "kit %d  pan 0 is center, L and R the ends. the box beside the list follows the sound.",
                 app->kit + 1);
         else if (on_chain(app))
             snprintf(line, sizeof line, "chain line %d  times 0 ends the list and it returns to line 1",
@@ -7121,6 +9372,8 @@ void app_draw(App *app, Screen *screen)
                 "scene %d  %d loops  tail %ds  return writes %s",
                 app->wavScene + 1, app->wavLoops, app->wavTail,
                 app->wavName[0] ? app->wavName : "scene.wav");
+        else if (on_set(app))
+            line[0] = 0;
         else if (on_seq(app))
             line[0] = 0;
         else
@@ -7131,23 +9384,27 @@ void app_draw(App *app, Screen *screen)
         now = app_now();
         if (app->hintText[0] != 0 && now < app->hintUntil)
             snprintf(line, sizeof line, "%s", app->hintText);
-        else if (!app->sync)
-            snprintf(line, sizeof line, "Jam Sync is not running. Space plays this machine at 60 bpm.");
-        else if (!app->running)
-            snprintf(line, sizeof line, "Clock is stopped. Start it on Jam Sync.");
         else
             line[0] = 0;
         put_fit(screen, 0, yHint, line, screen->cols >= 120 ? screen->cols : screen->cols - 22);
     }
     if (yKeys > 1) {
-        if (app->pick.on && app->pick.mode == PICK_SAVE)
-            snprintf(line, sizeof line, "esc cancels   k highlights the name   return saves");
+        if (app->wtOn)
+            snprintf(line, sizeof line, "esc closes   return keeps the cycle   letters narrow the list");
+        else if (app->pick.on && app->pick.mode == PICK_SAVE)
+            snprintf(line, sizeof line, "i k move   j leaves   l enters   return saves");
+        else if (app->pick.on && app->pick.mode == PICK_DIR)
+            snprintf(line, sizeof line, "i k move   j leaves   l enters   return uses this folder");
+        else if (app->pick.on && app->pick.mode == PICK_WAV)
+            snprintf(line, sizeof line, "i k move   j leaves   l enters   return loads   a plays");
         else if (app->pick.on)
-            snprintf(line, sizeof line, "esc cancels   return opens   backspace leaves the folder");
+            snprintf(line, sizeof line, "i k move   j leaves   l enters   return opens");
         else if (on_wav(app))
-            snprintf(line, sizeof line, "ijkl moves  shift-kl edits  return writes  ctrl-e export");
+            snprintf(line, sizeof line, "return edits   return on the folder chooses it   ctrl-e writes");
+        else if (on_set(app))
+            line[0] = 0;
         else
-            snprintf(line, sizeof line, "ikj move  l loop  shift-kl 1  shift-ui big  ` help  ctrl-e wav");
+            snprintf(line, sizeof line, "IJKL navigation  SHIFT jumps 10  RETURN edits");
         put_fit(screen, 0, yKeys, line, screen->cols >= 120 ? screen->cols : screen->cols - 22);
     }
     if (screen->cols < 120 && screen->cols >= 64 && yDesc > 1)
@@ -7191,6 +9448,14 @@ void app_set_sound_error(App *app, int err)
         app->soundErr = err;
 }
 
+void app_on_paint(App *app, void (*fn)(void *), void *arg)
+{
+    if (app == NULL)
+        return;
+    app->paint = fn;
+    app->paintArg = arg;
+}
+
 int app_quit(const App *app)
 {
     if (app == NULL)
@@ -7221,8 +9486,13 @@ App *app_new(void)
     a->digits = -1;
     a->knob = -1;
     a->keyOct = 4;
+    a->field = 0;
+    a->followPlay = 1;
     a->wavLoops = 1;
     a->wavTail = 6;
+    a->wavPct = -1;
+    if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
+        snprintf(a->wavDir, sizeof a->wavDir, ".");
     snprintf(a->wavName, sizeof a->wavName, "scene.wav");
     a->visible = 16;
     a->meter = 4;

@@ -476,6 +476,25 @@ static void map_key(int c, KeyIn *k)
     k->kind = KEYIN_NONE;
 }
 
+typedef struct LivePaint {
+    App *app;
+    Screen *screen;
+    int *have;
+} LivePaint;
+
+static void present(const Screen *screen); 
+
+static void live_paint(void *p)
+{
+    LivePaint *live;
+
+    live = (LivePaint *)p;
+    if (live == 0 || live->have == 0 || *live->have == 0 || live->screen == 0)
+        return;
+    app_draw(live->app, live->screen);
+    present(live->screen);
+}
+
 static void present(const Screen *screen)
 {
     int y;
@@ -509,6 +528,7 @@ static void present(const Screen *screen)
 void term_run(App *app)
 {
     Screen screen;
+    LivePaint live;
     int have;
 
     /* Ctrl-C is copy. raw() already delivers it as a key. Ignore the signal
@@ -523,6 +543,10 @@ void term_run(App *app)
     }
     have = 0;
     memset(&screen, 0, sizeof screen);
+    live.app = app;
+    live.screen = &screen;
+    live.have = &have;
+    app_on_paint(app, live_paint, &live);
     raw();
     noecho();
     keypad(stdscr, TRUE);
@@ -579,6 +603,7 @@ void term_run(App *app)
         else if (key.kind != KEYIN_NONE)
             app_key(app, &key);
     }
+    app_on_paint(app, 0, 0);
     screen_close(&screen);
     endwin();
     write(STDOUT_FILENO, "\033[>4;0m", 7);

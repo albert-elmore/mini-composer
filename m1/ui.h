@@ -46,6 +46,10 @@ int app_quit(const App *app);
 void app_key(App *app, const KeyIn *key);
 void app_draw(App *app, Screen *screen);
 
+/* Called while a wav export is writing, so the screen can show progress.
+   fn may be null. The callback runs on the key thread. */
+void app_on_paint(App *app, void (*fn)(void *), void *arg);
+
 /* Stereo interleaved 16-bit. Called from the audio thread. */
 void app_audio_fill(App *app, short *interleaved, int frames);
 void app_set_sound_error(App *app, int err);

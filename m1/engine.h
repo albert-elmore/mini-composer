@@ -81,8 +81,8 @@
  * Phase
  *   Sine and square restart at the beginning of the cycle on every
  *   trigger. Noise restarts at the beginning of its loop. A wav
- *   restarts at the start point selected by p4. Root pitch for a wav
- *   is MIDI 60 (C4), which plays the file at its own rate.
+ *   restarts at the start point selected by p4. The kit's root key
+ *   is the note that plays the file at its own rate. C4 is the default.
  */
 
 #ifndef MIA_ENGINE_H
@@ -92,7 +92,7 @@
 #define MIA_LFOS 14
 #define MIA_ENVS 8
 #define MIA_KIT_LFOS 12
-#define MIA_KIT_ENVS 2
+#define MIA_KIT_ENVS 3
 #define MIA_PLAY_LFOS (MIA_CHANNELS * MIA_KIT_LFOS)
 #define MIA_PLAY_ENVS (MIA_CHANNELS * MIA_KIT_ENVS)
 #define MIA_MAX_ROWS 256
@@ -115,6 +115,11 @@
 #define MIA_SQUARE 1
 #define MIA_NOISE 2
 #define MIA_WAV 3
+#define MIA_TABLE 4
+#define MIA_INST_COUNT 5
+#define MIA_WT_LEN 600          /* one Adventure Kid cycle */
+#define MIA_CHO_LEN 4096        /* chorus delay, power of two */
+#define MIA_DLY_LEN 65536       /* stereo delay, power of two, holds 1000 ms */
 
 #define MIA_NOTE_REST 0x00
 #define MIA_NOTE_TIE 0xFF
@@ -155,6 +160,7 @@
 #define MIA_DEST_DUR 6
 #define MIA_DEST_CUT 7
 #define MIA_DEST_LFO 8          /* envelope aims at one LFO's depth */
+#define MIA_DEST_LFO_RATE 9     /* envelope aims at one LFO's speed */
 #define MIA_DEST_COUNT 8
 
 typedef struct MiaStep {
@@ -197,9 +203,11 @@ typedef struct MiaLfo {
 typedef struct MiaEnv {
     unsigned char track;        /* channel whose notes open this envelope */
     unsigned char dest;         /* pitch, volume, pan, p4, or cutoff */
-    unsigned char depth;        /* 0 is off */
+    unsigned char depth;        /* 0 is off. Scales how much of the envelope reaches dest */
     unsigned short atkMs;       /* rise, 0 is instant */
-    unsigned short susMs;       /* fade after the key goes up, or hold */
+    unsigned short decMs;       /* fall from the peak to the sustain level */
+    unsigned char susLvl;       /* 0..255, held while the note is down */
+    unsigned short relMs;       /* fall to zero after the note */
 } MiaEnv;
 
 typedef struct MiaChannel {
@@ -232,6 +240,7 @@ typedef struct MiaChannel {
     unsigned char loopPat;
     unsigned short loopLo;
     unsigned short loopHi;
+    unsigned char solo;         /* not saved. Only solo tracks reach the master */
     MiaPattern pat[MIA_PATTERNS];
     const short *sample;
     unsigned long sampleFrames;
@@ -255,7 +264,27 @@ typedef struct MiaKit {
     MiaLfo lfo[MIA_KIT_LFOS];
     MiaEnv env[MIA_KIT_ENVS];
     unsigned char envLfo[MIA_KIT_ENVS]; /* which LFO, when an envelope's dest is LFO depth */
+    unsigned short wtIndex;     /* which single-cycle wave, when the instrument is table */
+    unsigned char choDelay;     /* chorus tap delay, 0 short .. 255 long */
+    unsigned char choDepth;     /* how far the taps wobble */
+    unsigned char choSpeed;     /* speed of that wobble */
+    unsigned char choMix;       /* 0 dry, 255 wet */
+    unsigned char choFb;        /* feedback of the taps */
+    unsigned char choWidth;     /* 0 mono, 255 full stereo */
+    unsigned char choOn;        /* 1 runs the chorus on this kit, any sound */
+    unsigned char dlyOn;        /* 1 runs the stereo delay */
+    unsigned short dlyMs;       /* delay time, 2..1000 ms */
+    unsigned char dlyFb;        /* delay feedback, 0 one repeat .. 255 a long tail */
+    unsigned char dlyMix;       /* 0 dry, 128 both, 255 the echo only */
+    unsigned char wavRoot;      /* note that plays a wav at its recorded speed */
+    unsigned short wavLoopLo;   /* loop start, 0..10000, hundredths of a percent */
+    unsigned short wavLoopHi;   /* loop end. At or below the start, the sample plays once */
+    unsigned short wavFade;     /* loop crossfade, milliseconds */
 } MiaKit;
+
+#define MIA_KEEP_DIR 1024
+#define MIA_KEEP_FILE 48
+#define MIA_KEEP_PROJ 256
 
 typedef struct MiaSong {
     MiaChannel ch[MIA_CHANNELS];
@@ -268,6 +297,10 @@ typedef struct MiaSong {
     unsigned char scenePat[MIA_SCENES][MIA_CHANNELS]; /* pattern index per track */
     unsigned char curScene;     /* scene last launched, 0..15 */
     MiaKit kit[MIA_KITS];
+    char exportDir[MIA_KEEP_DIR];   /* last wav folder */
+    char exportName[MIA_KEEP_FILE]; /* last wav file */
+    char projectDir[MIA_KEEP_DIR];  /* last project folder */
+    char projectName[MIA_KEEP_PROJ];
 } MiaSong;
 
 typedef struct MiaVoice {
@@ -358,13 +391,21 @@ typedef struct MiaEngine {
     unsigned long roll;              /* probability rolls */
     unsigned long lastMb;           /* last millibeat the sequencer checked */
     int haveMb;
-    int envStage[MIA_PLAY_ENVS];          /* 0 idle, 1 attack, 2 hold, 3 fade */
+    int envStage[MIA_PLAY_ENVS];          /* 0 idle, 1 attack, 2 decay, 3 sustain, 4 release */
     long envLeft[MIA_PLAY_ENVS];
     long envTotal[MIA_PLAY_ENVS];
+    int envFrom[MIA_PLAY_ENVS];           /* level where the release started */
     int envLevel[MIA_PLAY_ENVS];          /* 0..255 */
     const short *hear;          /* sample audition, or null */
     unsigned long hearFrames;
     int hearCh;
+    short choL[MIA_CHANNELS][MIA_CHO_LEN];
+    short choR[MIA_CHANNELS][MIA_CHO_LEN];
+    unsigned int choPos[MIA_CHANNELS];
+    unsigned int choPhase[MIA_CHANNELS][6];
+    short dlyL[MIA_CHANNELS][MIA_DLY_LEN];
+    short dlyR[MIA_CHANNELS][MIA_DLY_LEN];
+    unsigned int dlyPos[MIA_CHANNELS];
 } MiaEngine;
 
 int mia_hz_from_note(int note);
@@ -376,6 +417,10 @@ extern const unsigned short mia_pan_l[256];
 extern const unsigned short mia_pan_r[256];
 extern const unsigned int mia_noise_loop[256];
 extern const unsigned short mia_log_frac[256];
+
+int mia_wt_count(void);
+const char *mia_wt_name(int index);
+const short *mia_wt_samples(int index);
 
 void mia_song_init(MiaSong *song);
 void mia_engine_init(MiaEngine *e, MiaSong *song, const short *noise);
@@ -426,13 +471,20 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 12. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 20. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
    track, instrument settings, mute groups, side chains, and scenes.
    Version 12 adds chord notes, per-instrument voices, amplitude ADSR,
-   kits, and pattern chains. Older files open as one voice and no kit.
+   kits, and pattern chains.    Version 15 stores the wavetable cycle and
+   the chorus on each kit. Version 16 stores how many chorus copies.
+   Version 17 stores the last export path and the last project path.
+   Version 18 replaces that chorus with delay, depth, speed, mix,
+   feedback, and width. Version 19 stores the wav root key, loop
+   points, and loop crossfade. Version 20 stores the chorus switch
+   and the stereo delay.
+   Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.
    mia_song_sample_frames fills framesOut[4] so the caller can allocate.
