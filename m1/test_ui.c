@@ -102,9 +102,12 @@ static void expect_sample_roundtrip(void)
     MiaSong *back;
     short trackPcm[4];
     short kitPcm[3];
+    short stereoPcm[4];
+    short kitStereo[4];
     short *got[MIA_CHANNELS];
     unsigned char *buf;
     unsigned long frames[MIA_CHANNELS];
+    unsigned char chans[MIA_CHANNELS];
     long need;
     char err[80];
     int i;
@@ -116,6 +119,14 @@ static void expect_sample_roundtrip(void)
     kitPcm[0] = 7;
     kitPcm[1] = 8;
     kitPcm[2] = 9;
+    stereoPcm[0] = 1000;
+    stereoPcm[1] = -2000;
+    stereoPcm[2] = 3000;
+    stereoPcm[3] = -4000;
+    kitStereo[0] = 11;
+    kitStereo[1] = -22;
+    kitStereo[2] = 33;
+    kitStereo[3] = -44;
     song = (MiaSong *)calloc(1, sizeof *song);
     back = (MiaSong *)calloc(1, sizeof *back);
     expect(song != NULL && back != NULL, "sample song", NULL);
@@ -128,13 +139,19 @@ static void expect_sample_roundtrip(void)
     song->ch[1].instrument = MIA_WAV;
     song->ch[1].sample = trackPcm;
     song->ch[1].sampleFrames = 4;
+    song->ch[1].sampleCh = 1;
     snprintf(song->ch[1].fileName, sizeof song->ch[1].fileName, "track.wav");
+    song->ch[2].instrument = MIA_WAV;
+    song->ch[2].sample = stereoPcm;
+    song->ch[2].sampleFrames = 2;
+    song->ch[2].sampleCh = 2;
     song->kit[1].used = 1;
     song->kit[1].instrument = MIA_WAV;
     song->kit[3].used = 1;
     song->kit[3].instrument = MIA_WAV;
     song->kit[3].sample = kitPcm;
     song->kit[3].sampleFrames = 3;
+    song->kit[3].sampleCh = 1;
     song->kit[3].wavRoot = 69;
     song->kit[3].wavLoopLo = 1000;
     song->kit[3].wavLoopHi = 8000;
@@ -145,6 +162,11 @@ static void expect_sample_roundtrip(void)
     song->kit[3].dlyFb = 40;
     song->kit[3].dlyMix = 200;
     snprintf(song->kit[3].fileName, sizeof song->kit[3].fileName, "kit.wav");
+    song->kit[4].used = 1;
+    song->kit[4].instrument = MIA_WAV;
+    song->kit[4].sample = kitStereo;
+    song->kit[4].sampleFrames = 2;
+    song->kit[4].sampleCh = 2;
     snprintf(song->projectName, sizeof song->projectName, "with samples");
     need = mia_song_bytes(song);
     buf = need > 0 ? (unsigned char *)malloc((size_t)need) : NULL;
@@ -153,23 +175,38 @@ static void expect_sample_roundtrip(void)
     for (i = 0; i < MIA_CHANNELS; i++)
         got[i] = NULL;
     if (buf != NULL
-            && mia_song_sample_frames(buf, need, frames, err, (int)sizeof err) == 0) {
-        expect(frames[1] == 4, "track sample length", NULL);
+            && mia_song_sample_frames(buf, need, frames, chans, err, (int)sizeof err) == 0) {
+        expect(frames[1] == 4 && chans[1] == 1, "track sample length", NULL);
+        expect(frames[2] == 2 && chans[2] == 2, "stereo sample length", NULL);
         got[1] = (short *)malloc(4 * sizeof(short));
+        got[2] = (short *)malloc(4 * sizeof(short));
     }
-    expect(buf != NULL && got[1] != NULL
+    expect(buf != NULL && got[1] != NULL && got[2] != NULL
             && mia_song_import(back, buf, need, got, err, (int)sizeof err) == 0,
         err[0] ? err : "sample open", NULL);
     if (back->ch[1].sample != NULL) {
         expect(back->ch[1].sampleFrames == 4, "track frames", NULL);
         expect(back->ch[1].sample[0] == 100 && back->ch[1].sample[3] == 400,
             "track audio", NULL);
+        expect(back->ch[1].sampleCh == 1, "track is mono", NULL);
         expect(strcmp(back->ch[1].fileName, "track.wav") == 0, "track name", NULL);
     }
-    expect(back->kit[3].sampleFrames == 3, "kit frames", NULL);
+    if (back->ch[2].sample != NULL) {
+        expect(back->ch[2].sampleFrames == 2 && back->ch[2].sampleCh == 2,
+            "stereo frames", NULL);
+        expect(back->ch[2].sample[0] == 1000 && back->ch[2].sample[1] == -2000
+                && back->ch[2].sample[2] == 3000 && back->ch[2].sample[3] == -4000,
+            "stereo audio", NULL);
+    }
+    expect(back->kit[3].sampleFrames == 3 && back->kit[3].sampleCh == 1, "kit frames", NULL);
     expect(back->kit[3].sample != NULL
             && back->kit[3].sample[0] == 7 && back->kit[3].sample[2] == 9,
         "kit audio", NULL);
+    expect(back->kit[4].sampleFrames == 2 && back->kit[4].sampleCh == 2
+            && back->kit[4].sample != NULL
+            && back->kit[4].sample[0] == 11 && back->kit[4].sample[1] == -22
+            && back->kit[4].sample[3] == -44,
+        "kit stereo", NULL);
     expect(back->kit[3].wavRoot == 69 && back->kit[3].wavLoopHi == 8000
             && back->kit[3].wavFade == 12, "kit loop", NULL);
     expect(back->kit[3].choOn == 1 && back->kit[3].dlyOn == 1
@@ -179,9 +216,122 @@ static void expect_sample_roundtrip(void)
     for (i = 0; i < MIA_KITS; i++)
         free((void *)back->kit[i].sample);
     free(got[1]);
+    free(got[2]);
     free(buf);
     free(song);
     free(back);
+}
+
+static void put_le16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v & 255u);
+    p[1] = (unsigned char)((v >> 8) & 255u);
+}
+
+static void put_le32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v & 255u);
+    p[1] = (unsigned char)((v >> 8) & 255u);
+    p[2] = (unsigned char)((v >> 16) & 255u);
+    p[3] = (unsigned char)((v >> 24) & 255u);
+}
+
+static void expect_wav_decode(void)
+{
+    unsigned char wav[64];
+    short dst[8];
+    long frames;
+    int chans;
+    char err[64];
+    int rc;
+
+    memset(wav, 0, sizeof wav);
+    memcpy(wav, "RIFF", 4);
+    memcpy(wav + 8, "WAVE", 4);
+    memcpy(wav + 12, "fmt ", 4);
+    put_le32(wav + 16, 16);
+    put_le16(wav + 20, 1);
+    put_le16(wav + 22, 2);
+    put_le32(wav + 24, 44100);
+    put_le32(wav + 28, 44100 * 4);
+    put_le16(wav + 32, 4);
+    put_le16(wav + 34, 16);
+    memcpy(wav + 36, "data", 4);
+    put_le32(wav + 40, 8);
+    put_le16(wav + 44, 1000);
+    put_le16(wav + 46, (unsigned)(-2000 & 0xFFFF));
+    put_le16(wav + 48, 3000);
+    put_le16(wav + 50, (unsigned)(-4000 & 0xFFFF));
+    frames = 0;
+    chans = 0;
+    err[0] = 0;
+    rc = mia_wav_decode(wav, 52, dst, 4, &frames, &chans, err, (int)sizeof err);
+    expect(rc == 0 && frames == 2 && chans == 2, err[0] ? err : "stereo decode", NULL);
+    expect(dst[0] == 1000 && dst[1] == -2000 && dst[2] == 3000 && dst[3] == -4000,
+        "stereo samples", NULL);
+
+    put_le16(wav + 22, 1);
+    put_le32(wav + 28, 44100 * 2);
+    put_le16(wav + 32, 2);
+    put_le32(wav + 40, 4);
+    put_le16(wav + 44, 1000);
+    put_le16(wav + 46, 3000);
+    rc = mia_wav_decode(wav, 48, dst, 4, &frames, &chans, err, (int)sizeof err);
+    expect(rc == 0 && frames == 2 && chans == 1, "mono decode", NULL);
+    expect(dst[0] == 1000 && dst[1] == 3000, "mono samples", NULL);
+}
+
+static void expect_stereo_play(void)
+{
+    MiaSong *song;
+    MiaEngine *e;
+    short pcm[128];
+    short mono[64];
+    short *out;
+    MiaClockPos pos;
+    int i;
+
+    song = (MiaSong *)calloc(1, sizeof *song);
+    e = (MiaEngine *)calloc(1, sizeof *e);
+    out = (short *)calloc(64, sizeof(short));
+    expect(song != NULL && e != NULL && out != NULL, "stereo engine", NULL);
+    if (song == NULL || e == NULL || out == NULL) {
+        free(song);
+        free(e);
+        free(out);
+        return;
+    }
+    mia_song_init(song);
+    for (i = 0; i < 64; i++) {
+        pcm[i * 2] = 16000;
+        pcm[i * 2 + 1] = -16000;
+        mono[i] = 16000;
+    }
+    song->ch[0].instrument = MIA_WAV;
+    song->ch[0].adsrA = 0;
+    song->ch[0].sample = pcm;
+    song->ch[0].sampleFrames = 64;
+    song->ch[0].sampleCh = 2;
+    song->kit[0].instrument = MIA_WAV;
+    song->kit[0].adsrA = 0;
+    song->kit[0].sample = NULL;
+    mia_engine_init(e, song, NULL);
+    mia_preview(e, 0, 60);
+    memset(&pos, 0, sizeof pos);
+    mia_render(e, out, 16, &pos, 6000, 4, 0);
+    expect(out[4] > 200 && out[5] < -200, "stereo ears", NULL);
+
+    song->ch[0].sample = mono;
+    song->ch[0].sampleCh = 1;
+    mia_engine_init(e, song, NULL);
+    mia_preview(e, 0, 60);
+    memset(&pos, 0, sizeof pos);
+    memset(out, 0, 64 * sizeof(short));
+    mia_render(e, out, 16, &pos, 6000, 4, 0);
+    expect(out[4] > 200 && out[5] > 200, "mono reaches both ears", NULL);
+    free(out);
+    free(e);
+    free(song);
 }
 
 int main(void)
@@ -196,6 +346,8 @@ int main(void)
     long tail;
 
     expect_sample_roundtrip();
+    expect_wav_decode();
+    expect_stereo_play();
     if (mkdtemp(dir) == NULL) {
         fprintf(stderr, "FAIL temp dir\n");
         return 1;
@@ -567,16 +719,48 @@ int main(void)
     expect(has(&screen, "tail"), "wav tail", &screen);
     expect(has(&screen, "44100"), "wav rate", &screen);
     expect(has(&screen, "scene.wav"), "wav name", &screen);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
+    k = ch_key('4');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "scene    14"), "scene field takes a digit", &screen);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
+    k = ch_key('k');
+    app_key(app, &k);
+    k = ch_key('i');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "scene    14"), "return leaves the scene field", &screen);
     for (i = 0; i < 4; i++) {
         k = ch_key('k');
         app_key(app, &k);
     }
+    k = ch_key('i');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "scene.wav"), "i leaves the file name", &screen);
+    expect(!has(&screen, "scene.wavi"), "i is not typed into the name", &screen);
+    k = ch_key('k');
+    app_key(app, &k);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
     k = ch_key('r');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "scene.wavr"), "wav name takes r", &screen);
     k = kind_key(KEYIN_DELETE, 0);
     app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "scene.wav"), "delete removes the typed letter", &screen);
+    expect(!has(&screen, "scene.wavr"), "the extra letter is gone", &screen);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
+    k = ch_key('i');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(!has(&screen, "scene.wavi"), "return leaves the file name", &screen);
     k = ctrl_key('e');
     app_key(app, &k);
     app_draw(app, &screen);

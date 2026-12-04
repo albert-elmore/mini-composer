@@ -146,6 +146,7 @@ struct App {
     int wavTail;               /* seconds of release after the patterns stop */
     char wavDir[PATH_MAX];     /* folder the export writes into */
     char wavName[48];
+    int wavCaret;              /* character under the cursor while a wav field is open */
     char projDir[PATH_MAX];    /* folder of the last opened or saved project */
     char projName[256];
     int wavPct;                /* 0..100 while a wav is writing, else -1 */
@@ -3333,6 +3334,163 @@ static void wav_show(App *a, int pct)
         a->paint(a->paintArg);
 }
 
+static void wav_field_text(const App *a, char *dst, int cap)
+{
+    if (cap < 1)
+        return;
+    dst[0] = 0;
+    if (a->row == 0)
+        snprintf(dst, (size_t)cap, "%d", a->wavScene + 1);
+    else if (a->row == 1)
+        snprintf(dst, (size_t)cap, "%d", a->wavLoops);
+    else if (a->row == 2)
+        snprintf(dst, (size_t)cap, "%d", a->wavTail);
+    else if (a->row == 4)
+        snprintf(dst, (size_t)cap, "%s", a->wavName[0] ? a->wavName : "scene.wav");
+}
+
+static void wav_clamp_caret(App *a)
+{
+    char text[64];
+    int n;
+
+    wav_field_text(a, text, (int)sizeof text);
+    n = (int)strlen(text);
+    if (n < 1)
+        n = 1;
+    if (a->wavCaret < 0)
+        a->wavCaret = 0;
+    if (a->wavCaret > n - 1)
+        a->wavCaret = n - 1;
+}
+
+static void wav_take_number(App *a, const char *text)
+{
+    int n;
+    int i;
+    int cap;
+
+    n = 0;
+    for (i = 0; text[i] >= '0' && text[i] <= '9'; i++)
+        n = n * 10 + (text[i] - '0');
+    if (a->row == 0)
+        cap = 16;
+    else if (a->row == 1)
+        cap = 32;
+    else
+        cap = 30;
+    if (a->row == 2) {
+        if (n < 0)
+            n = 0;
+        if (n > cap)
+            n = cap;
+        a->wavTail = n;
+    } else if (a->row == 1) {
+        if (n < 1)
+            n = 1;
+        if (n > cap)
+            n = cap;
+        a->wavLoops = n;
+    } else {
+        if (n < 1)
+            n = 1;
+        if (n > cap)
+            n = cap;
+        a->wavScene = n - 1;
+    }
+    a->digits = -1;
+    a->digitN = 0;
+}
+
+/* A digit that would make more than two characters, or a number past
+   the field's maximum, starts the number over. That is the same rule
+   as typing the value without the cursor. */
+static void wav_edit_number(App *a, int ch, int del)
+{
+    char text[16];
+    char next[16];
+    int n;
+    int at;
+    int cap;
+    int val;
+    int i;
+
+    wav_field_text(a, text, (int)sizeof text);
+    n = (int)strlen(text);
+    at = a->wavCaret;
+    if (at < 0)
+        at = 0;
+    if (at > n)
+        at = n;
+    if (del) {
+        if (n < 1)
+            return;
+        if (at >= n)
+            at = n - 1;
+        memmove(text + at, text + at + 1, (size_t)(n - at));
+        a->wavCaret = at > 0 ? at - 1 : 0;
+        wav_take_number(a, text);
+        wav_clamp_caret(a);
+        return;
+    }
+    if (n > 0 && at < n)
+        at = at + 1;
+    if (n + 1 >= (int)sizeof next)
+        return;
+    memcpy(next, text, (size_t)at);
+    next[at] = (char)ch;
+    memcpy(next + at + 1, text + at, (size_t)(n - at + 1));
+    val = 0;
+    for (i = 0; next[i] >= '0' && next[i] <= '9'; i++)
+        val = val * 10 + (next[i] - '0');
+    cap = (a->row == 0) ? 16 : (a->row == 1) ? 32 : 30;
+    if (i > 2 || val > cap) {
+        next[0] = (char)ch;
+        next[1] = 0;
+        a->wavCaret = 0;
+    } else
+        a->wavCaret = at;
+    wav_take_number(a, next);
+    wav_clamp_caret(a);
+}
+
+static void wav_insert(char *text, size_t cap, int *caret, int ch)
+{
+    size_t n;
+    int at;
+
+    n = strlen(text);
+    if (n + 1 >= cap)
+        return;
+    at = *caret;
+    if (at < 0)
+        at = 0;
+    if (n > 0 && at < (int)n)
+        at = at + 1;
+    if (at > (int)n)
+        at = (int)n;
+    memmove(text + at + 1, text + at, n - (size_t)at + 1);
+    text[at] = (char)ch;
+    *caret = at;
+}
+
+static void wav_erase(char *text, int *caret)
+{
+    size_t n;
+    int at;
+
+    n = strlen(text);
+    at = *caret;
+    if (n == 0)
+        return;
+    if (at < 0)
+        at = 0;
+    if (at >= (int)n)
+        at = (int)n - 1;
+    memmove(text + at, text + at + 1, n - (size_t)at);
+    *caret = at > 0 ? at - 1 : 0;
+}
+
 static void wav_nudge(App *a, int delta)
 {
     a->digits = -1;
@@ -3356,6 +3514,7 @@ static void wav_nudge(App *a, int delta)
         if (a->wavTail > 30)
             a->wavTail = 30;
     }
+    wav_clamp_caret(a);
 }
 
 static void wav_type_digit(App *a, int d)
@@ -3363,23 +3522,15 @@ static void wav_type_digit(App *a, int d)
     int n;
     int cap;
 
-    if (a->row == 3 || a->row == 4) {
-        char *text;
-        size_t cap;
-        size_t nlen;
-
-        if (a->row == 3) {
-            text = a->wavDir;
-            cap = sizeof a->wavDir;
-        } else {
-            text = a->wavName;
-            cap = sizeof a->wavName;
-        }
-        nlen = strlen(text);
-        if (nlen + 1 < cap) {
-            text[nlen] = (char)('0' + d);
-            text[nlen + 1] = 0;
-        }
+    if (a->row == 4) {
+        if (a->field)
+            wav_insert(a->wavName, sizeof a->wavName, &a->wavCaret, '0' + d);
+        return;
+    }
+    if (a->row == 3)
+        return;
+    if (a->field && a->row <= 2) {
+        wav_edit_number(a, '0' + d, 0);
         return;
     }
     cap = (a->row == 0) ? 16 : (a->row == 1) ? 32 : 30;
@@ -3424,26 +3575,6 @@ static int wav_dir_char(int ch)
     return 0;
 }
 
-static void wav_append(char *text, size_t cap, int ch)
-{
-    size_t n;
-
-    n = strlen(text);
-    if (n + 1 < cap) {
-        text[n] = (char)ch;
-        text[n + 1] = 0;
-    }
-}
-
-static void wav_backspace(char *text)
-{
-    size_t n;
-
-    n = strlen(text);
-    if (n > 0)
-        text[n - 1] = 0;
-}
-
 static void picker_start(App *a, int mode);
 
 static void wav_key(App *a, const KeyIn *k)
@@ -3474,6 +3605,12 @@ static void wav_key(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_LEFT || k->kind == KEYIN_RIGHT) {
+        if (a->field && (a->row <= 2 || a->row == 4)) {
+            wav_clamp_caret(a);
+            a->wavCaret += (k->kind == KEYIN_RIGHT) ? 1 : -1;
+            wav_clamp_caret(a);
+            return;
+        }
         if (!a->field && !k->meta)
             return;
         step = (k->kind == KEYIN_RIGHT) ? 10 : -10;
@@ -3494,9 +3631,20 @@ static void wav_key(App *a, const KeyIn *k)
             a->digits = -1;
             a->digitN = 0;
             a->field = 0;
-            hint(a, "Locked");
+            a->wavCaret = 0;
+            hint(a, "Moving");
         } else {
             a->field = 1;
+            a->digits = -1;
+            a->digitN = 0;
+            {
+                char text[64];
+
+                wav_field_text(a, text, (int)sizeof text);
+                a->wavCaret = (int)strlen(text);
+            }
+            if (a->wavCaret > 0)
+                a->wavCaret--;
             hint(a, "Editing");
         }
         return;
@@ -3506,8 +3654,12 @@ static void wav_key(App *a, const KeyIn *k)
         picker_start(a, PICK_DIR);
         return;
     }
-    if (k->kind == KEYIN_DELETE && a->row == 4) {
-        wav_backspace(a->wavName);
+    if (k->kind == KEYIN_DELETE && a->field && a->row == 4) {
+        wav_erase(a->wavName, &a->wavCaret);
+        return;
+    }
+    if (k->kind == KEYIN_DELETE && a->field && a->row <= 2) {
+        wav_edit_number(a, 0, 1);
         return;
     }
     if (a->row == 3)
@@ -3516,8 +3668,8 @@ static void wav_key(App *a, const KeyIn *k)
         wav_type_digit(a, ch - '0');
         return;
     }
-    if (a->row == 4 && wav_name_char(ch) && !k->ctrl && !k->meta)
-        wav_append(a->wavName, sizeof a->wavName, ch);
+    if (a->field && a->row == 4 && wav_name_char(ch) && !k->ctrl && !k->meta)
+        wav_insert(a->wavName, sizeof a->wavName, &a->wavCaret, ch);
 }
 
 static void goto_page(App *a, int page)
@@ -3854,6 +4006,7 @@ static void read_project(App *a, const char *path)
     short *samples[MIA_CHANNELS];
     short *old[MIA_CHANNELS];
     unsigned long frames[MIA_CHANNELS];
+    unsigned char chans[MIA_CHANNELS];
     char err[64];
     int i;
     int rc;
@@ -3895,7 +4048,7 @@ static void read_project(App *a, const char *path)
         goto done;
     }
     fclose(f);
-    if (mia_song_sample_frames(buf, size, frames, err, (int)sizeof err) != 0) {
+    if (mia_song_sample_frames(buf, size, frames, chans, err, (int)sizeof err) != 0) {
         if (strcmp(err, "Not a MIA SEQ file") == 0)
             snprintf(err, sizeof err, "That is a sample or another file. ctrl-O opens a project.");
         else if (err[0] == 0)
@@ -3905,7 +4058,7 @@ static void read_project(App *a, const char *path)
     for (i = 0; i < MIA_CHANNELS; i++) {
         if (frames[i] == 0)
             continue;
-        samples[i] = (short *)malloc(frames[i] * sizeof(short));
+        samples[i] = (short *)malloc(frames[i] * (chans[i] >= 2 ? 2UL : 1UL) * sizeof(short));
         if (samples[i] == NULL) {
             snprintf(err, sizeof err, "Not enough memory");
             goto done;
@@ -3977,7 +4130,7 @@ static void base_name(const char *path, char *dst, int n)
 }
 
 static short *read_wav(const char *path, long *outFrames, int *truncated,
-    char *err, int errLen, char *name, int nameLen)
+    char *err, int errLen, char *name, int nameLen, int *outChans)
 {
     FILE *f;
     long size;
@@ -3985,12 +4138,15 @@ static short *read_wav(const char *path, long *outFrames, int *truncated,
     short *mono;
     long cap;
     long frames;
+    int chans;
     int rc;
 
     *outFrames = 0;
     *truncated = 0;
     err[0] = 0;
     name[0] = 0;
+    if (outChans != 0)
+        *outChans = 1;
     f = fopen(path, "rb");
     if (f == NULL) {
         snprintf(err, (size_t)errLen, "Could not open that file");
@@ -4031,14 +4187,15 @@ static short *read_wav(const char *path, long *outFrames, int *truncated,
     }
     fclose(f);
     cap = 30L * (long)MIA_RATE;
-    mono = (short *)malloc((size_t)cap * sizeof(short));
+    mono = (short *)malloc((size_t)cap * 2 * sizeof(short));
     if (mono == NULL) {
         free(raw);
         snprintf(err, (size_t)errLen, "Not enough memory");
         return NULL;
     }
     frames = 0;
-    rc = mia_wav_decode(raw, size, mono, cap, &frames, err, errLen);
+    chans = 1;
+    rc = mia_wav_decode(raw, size, mono, cap, &frames, &chans, err, errLen);
     free(raw);
     if (rc != 0 || frames < 1) {
         free(mono);
@@ -4049,6 +4206,8 @@ static short *read_wav(const char *path, long *outFrames, int *truncated,
     base_name(path, name, nameLen);
     *outFrames = frames;
     *truncated = frames >= cap;
+    if (outChans != 0)
+        *outChans = chans >= 2 ? 2 : 1;
     return mono;
 }
 
@@ -4060,11 +4219,13 @@ static void load_wav_path(App *a, const char *path)
     char err[64];
     char name[32];
     int ch;
+    int chans;
     short *old;
 
     ch = a->ch;
+    chans = 1;
     pthread_mutex_unlock(&a->mu);
-    mono = read_wav(path, &frames, &truncated, err, (int)sizeof err, name, 32);
+    mono = read_wav(path, &frames, &truncated, err, (int)sizeof err, name, 32, &chans);
     pthread_mutex_lock(&a->mu);
     if (mono == NULL) {
         hint(a, err[0] ? err : "Could not read that wav");
@@ -4077,6 +4238,7 @@ static void load_wav_path(App *a, const char *path)
         old = (short *)kit->sample;
         kit->sample = mono;
         kit->sampleFrames = (unsigned long)frames;
+        kit->sampleCh = (unsigned char)(chans >= 2 ? 2 : 1);
         kit->instrument = MIA_WAV;
         kit->used = 1;
         snprintf(kit->fileName, sizeof kit->fileName, "%s", name);
@@ -4085,6 +4247,7 @@ static void load_wav_path(App *a, const char *path)
         old = (short *)a->song.ch[ch].sample;
         a->song.ch[ch].sample = mono;
         a->song.ch[ch].sampleFrames = (unsigned long)frames;
+        a->song.ch[ch].sampleCh = (unsigned char)(chans >= 2 ? 2 : 1);
         a->song.ch[ch].instrument = MIA_WAV;
         snprintf(a->song.ch[ch].fileName, sizeof a->song.ch[ch].fileName, "%s", name);
         if (ch >= 0 && ch < MIA_KITS) {
@@ -4113,12 +4276,14 @@ static void clear_wav(App *a)
         old = (short *)a->song.kit[a->kit].sample;
         a->song.kit[a->kit].sample = NULL;
         a->song.kit[a->kit].sampleFrames = 0;
+        a->song.kit[a->kit].sampleCh = 0;
         a->song.kit[a->kit].fileName[0] = 0;
         free(old);
     } else {
         old = (short *)a->song.ch[a->ch].sample;
         a->song.ch[a->ch].sample = NULL;
         a->song.ch[a->ch].sampleFrames = 0;
+        a->song.ch[a->ch].sampleCh = 0;
         a->song.ch[a->ch].fileName[0] = 0;
         free(old);
     }
@@ -4184,6 +4349,7 @@ static void audition_file(App *a)
     short *pcm;
     long frames;
     int truncated;
+    int chans;
     int ch;
 
     if (a->pick.sel < 0 || a->pick.sel >= a->pick.count)
@@ -4196,7 +4362,8 @@ static void audition_file(App *a)
         hint(a, "Path is too long");
         return;
     }
-    pcm = read_wav(path, &frames, &truncated, err, (int)sizeof err, name, (int)sizeof name);
+    chans = 1;
+    pcm = read_wav(path, &frames, &truncated, err, (int)sizeof err, name, (int)sizeof name, &chans);
     if (pcm == NULL) {
         hint(a, err[0] != 0 ? err : "Not a sample");
         return;
@@ -4209,7 +4376,7 @@ static void audition_file(App *a)
         ch = a->kit;
     if (ch < 0 || ch >= MIA_CHANNELS)
         ch = 0;
-    mia_preview_wav(&a->engine, ch, pcm, a->hearFrames);
+    mia_preview_wav(&a->engine, ch, pcm, a->hearFrames, chans);
     hint(a, truncated ? "Audition, first 30 seconds" : "Audition");
 }
 
@@ -5521,16 +5688,20 @@ static void release_samples(MiaSong *s)
         s->kit[i].sample = 0;
 }
 
-static short *dup_pcm(const short *src, unsigned long frames)
+static short *dup_pcm(const short *src, unsigned long frames, int chans)
 {
     short *p;
+    unsigned long n;
 
     if (src == 0 || frames == 0)
         return 0;
-    p = (short *)malloc(frames * sizeof(short));
+    if (chans < 2)
+        chans = 1;
+    n = frames * (unsigned long)chans;
+    p = (short *)malloc(n * sizeof(short));
     if (p == 0)
         return 0;
-    memcpy(p, src, frames * sizeof(short));
+    memcpy(p, src, n * sizeof(short));
     return p;
 }
 
@@ -5544,14 +5715,20 @@ static Snap *snap_take(const MiaSong *song)
         return 0;
     s->song = *song;
     for (i = 0; i < MIA_CHANNELS; i++) {
-        s->song.ch[i].sample = dup_pcm(song->ch[i].sample, song->ch[i].sampleFrames);
-        if (song->ch[i].sample != 0 && s->song.ch[i].sample == 0)
+        s->song.ch[i].sample = dup_pcm(song->ch[i].sample, song->ch[i].sampleFrames,
+            (int)song->ch[i].sampleCh);
+        if (song->ch[i].sample != 0 && s->song.ch[i].sample == 0) {
             s->song.ch[i].sampleFrames = 0;
+            s->song.ch[i].sampleCh = 0;
+        }
     }
     for (i = 0; i < MIA_KITS; i++) {
-        s->song.kit[i].sample = dup_pcm(song->kit[i].sample, song->kit[i].sampleFrames);
-        if (song->kit[i].sample != 0 && s->song.kit[i].sample == 0)
+        s->song.kit[i].sample = dup_pcm(song->kit[i].sample, song->kit[i].sampleFrames,
+            (int)song->kit[i].sampleCh);
+        if (song->kit[i].sample != 0 && s->song.kit[i].sample == 0) {
             s->song.kit[i].sampleFrames = 0;
+            s->song.kit[i].sampleCh = 0;
+        }
     }
     return s;
 }
@@ -6506,7 +6683,7 @@ static void dispatch(App *a, const KeyIn *k)
         int bareL;
         int typingName;
 
-        typingName = on_wav(a) && a->row == 4;
+        typingName = on_wav(a) && a->field && a->row == 4;
         bareL = on_seq(a) && a->visual && !moved.meta && !moved.shift
             && (moved.ch == 'l' || moved.ch == 'L');
         dir = nav_dir(moved.ch);
@@ -8583,6 +8760,8 @@ static const char *help_line(int i)
         "noise           P4 0 is 2 s. 255 is 1 ms. G9 holds one sample.",
         "pan             0 is the left ear, 128 is both, 255 is the right ear.",
         "wav exports the current scene. Return edits scene, loops, tail, and the file.",
+        "A cursor blinks on the character. j and l move it on a number. Return again leaves,",
+        "and i and k move between the rows. The file name takes letters only while it is open.",
         "Return on the folder opens a browser, the same way saving a project does.",
         "Return on this folder uses it. ctrl-e writes 16-bit stereo at 44100 Hz.",
         "The export folder and file stay with the project. Save remembers the project file.",
@@ -9166,6 +9345,12 @@ static void draw_kit(App *a, Screen *s, int y0, int height)
         draw_fx(a, s, KIT_LIST_W, y0 + 2, height - 2);
 }
 
+static int wav_cursor_on(const App *a)
+{
+    (void)a;
+    return ((app_now() / 500000ULL) & 1ULL) == 0ULL;
+}
+
 static void draw_wav(App *a, Screen *s, int y0, int height)
 {
     char line[PATH_MAX + 32];
@@ -9219,7 +9404,30 @@ static void draw_wav(App *a, Screen *s, int y0, int height)
             val = shown;
         }
         snprintf(line, sizeof line, "%-8s %s", label[i], val);
-        put_str(s, 0, y, line, i == a->row ? 9 : -1, i == a->row ? (int)strlen(val) : 0);
+        if (i == a->row && a->field && i != 3) {
+            int caret;
+            int vlen;
+
+            vlen = (int)strlen(val);
+            caret = a->wavCaret;
+            if (vlen < 1)
+                vlen = 1;
+            if (caret < 0)
+                caret = 0;
+            if (caret > vlen - 1)
+                caret = vlen - 1;
+            if (wav_cursor_on(a))
+                put_str(s, 0, y, line, 9 + caret, 1);
+            else
+                put_str(s, 0, y, line, -1, 0);
+        } else {
+            int hw;
+
+            hw = (int)strlen(val);
+            if (hw < 1)
+                hw = 1;
+            put_str(s, 0, y, line, i == a->row ? 9 : -1, i == a->row ? hw : 0);
+        }
         y++;
     }
     frames = wav_play_frames(a) + (long)a->wavTail * 44100L;
@@ -9231,7 +9439,7 @@ static void draw_wav(App *a, Screen *s, int y0, int height)
         y++;
     }
     if (y - y0 < height) {
-        put_str(s, 0, y, "return edits   return on the folder chooses it   ctrl-e writes", -1, 0);
+        put_str(s, 0, y, "return edits   return again leaves   ctrl-e writes", -1, 0);
         y++;
     }
     if (a->wavPct >= 0 && (y - y0) < height) {
@@ -9400,7 +9608,7 @@ void app_draw(App *app, Screen *screen)
         else if (app->pick.on)
             snprintf(line, sizeof line, "i k move   j leaves   l enters   return opens");
         else if (on_wav(app))
-            snprintf(line, sizeof line, "return edits   return on the folder chooses it   ctrl-e writes");
+            snprintf(line, sizeof line, "return edits   return again leaves   ctrl-e writes");
         else if (on_set(app))
             line[0] = 0;
         else

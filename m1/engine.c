@@ -578,8 +578,14 @@ static unsigned long rd_le32(const unsigned char *p)
         | ((unsigned long)p[3] << 24);
 }
 
+static int sample_span(int ch)
+{
+    return ch >= 2 ? 2 : 1;
+}
+
 int mia_wav_decode(const unsigned char *bytes, long size,
-    short *dst, long dstCap, long *outFrames, char *err, int errLen)
+    short *dst, long dstCap, long *outFrames, int *outChans,
+    char *err, int errLen)
 {
     long pos;
     int channels;
@@ -594,6 +600,8 @@ int mia_wav_decode(const unsigned char *bytes, long size,
 
     if (outFrames != 0)
         *outFrames = 0;
+    if (outChans != 0)
+        *outChans = 1;
     set_err(err, errLen, "");
     if (bytes == 0 || size < 44 || dst == 0 || dstCap < 1) {
         set_err(err, errLen, "Not a wav");
@@ -681,6 +689,7 @@ int mia_wav_decode(const unsigned char *bytes, long size,
             break;
         if (channels == 1) {
             s = (short)rd_le16(bytes + base);
+            dst[o] = s;
             i += 2;
         } else {
             long l;
@@ -690,10 +699,10 @@ int mia_wav_decode(const unsigned char *bytes, long size,
                 break;
             l = (short)rd_le16(bytes + base);
             r = (short)rd_le16(bytes + base + 2);
-            s = (short)((l + r) / 2);
+            dst[o * 2] = (short)l;
+            dst[o * 2 + 1] = (short)r;
             i += 4;
         }
-        dst[o] = s;
         o++;
     }
     if (o < 1) {
@@ -702,6 +711,8 @@ int mia_wav_decode(const unsigned char *bytes, long size,
     }
     if (outFrames != 0)
         *outFrames = o;
+    if (outChans != 0)
+        *outChans = channels >= 2 ? 2 : 1;
     return 0;
 }
 
@@ -1658,22 +1669,30 @@ static long sine_at(unsigned int phase)
 static long hold(MiaVoice *v, long osc)
 {
     v->lastOsc = osc;
+    v->lastOscR = osc;
     return osc;
 }
 
-static long wav_at(const short *sample, unsigned long frames,
+static long wav_at(const short *sample, unsigned long frames, int span, int ear,
     unsigned long idx, unsigned int frac, unsigned long next)
 {
     long a;
     long b;
+    unsigned long ia;
+    unsigned long ib;
 
-    if (sample == 0 || frames == 0 || idx >= frames)
+    if (sample == 0 || frames == 0 || span < 1 || idx >= frames)
         return 0;
-    a = sample[idx];
+    if (ear < 0 || ear >= span)
+        ear = 0;
+    ia = idx * (unsigned long)span + (unsigned long)ear;
+    a = sample[ia];
     if (next >= frames)
         b = a;
-    else
-        b = sample[next];
+    else {
+        ib = next * (unsigned long)span + (unsigned long)ear;
+        b = sample[ib];
+    }
     return a + (long)(((long long)(b - a) * (long long)frac) >> 16);
 }
 
@@ -1707,7 +1726,8 @@ static unsigned long long wav_wrap(unsigned long long pos, unsigned long long st
     return land;
 }
 
-static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample, unsigned long sampleFrames)
+static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample,
+    unsigned long sampleFrames, int sampleCh, long *rightOut)
 {
     int p4;
     long osc;
@@ -1796,9 +1816,12 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample, unsigned 
     }
     /* A wav past its end keeps the last sample through the 5 ms fade.
        A loop jumps from the end point back to the start, and the
-       crossfade blends those two edges. */
+       crossfade blends those two edges. Stereo reads both ears from
+       the same frame, then the position moves once. */
     if (sample == 0 || sampleFrames == 0) {
         start_release(v);
+        if (rightOut != 0)
+            *rightOut = v->lastOscR;
         return v->lastOsc;
     }
     {
@@ -1813,6 +1836,9 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample, unsigned 
         unsigned int inc;
         int root;
         int looping;
+        int span;
+        int ear;
+        long pair[2];
 
         kit = 0;
         if (e->song != 0 && v->home >= 0 && v->home < MIA_KITS)
@@ -1838,38 +1864,53 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample, unsigned 
         frac = (unsigned int)(v->pos & 0xFFFFULL);
         if (!looping && idx >= sampleFrames) {
             start_release(v);
+            if (rightOut != 0)
+                *rightOut = v->lastOscR;
             return v->lastOsc;
         }
         if (looping && idx + 1UL >= hi)
             next = lo;
         else
             next = idx + 1UL;
-        if (!looping && idx + 1UL >= sampleFrames) {
-            long a;
+        span = sample_span(sampleCh);
+        pair[0] = 0;
+        pair[1] = 0;
+        for (ear = 0; ear < span; ear++) {
+            long one;
 
-            a = idx < sampleFrames ? sample[idx] : 0;
-            osc = a + (long)(((long long)(0 - a) * (long long)frac) >> 16);
-        } else
-            osc = wav_at(sample, sampleFrames, idx, frac, next);
-        if (looping && xf > 0 && idx + xf >= hi) {
-            unsigned long long fadeQ;
-            unsigned long long along;
-            unsigned long long head;
-            long other;
-            unsigned int t;
+            if (!looping && idx + 1UL >= sampleFrames) {
+                long a;
 
-            fadeQ = (unsigned long long)xf << 16;
-            along = v->pos - (((unsigned long long)hi << 16) - fadeQ);
-            if (along < fadeQ) {
-                head = ((unsigned long long)lo << 16) + along;
-                other = wav_at(sample, sampleFrames,
-                    (unsigned long)(head >> 16),
-                    (unsigned int)(head & 0xFFFFULL),
-                    (unsigned long)(head >> 16) + 1UL);
-                t = (unsigned int)((along << 16) / fadeQ);
-                osc = osc + (long)(((long long)(other - osc) * (long long)t) >> 16);
+                a = 0;
+                if (idx < sampleFrames)
+                    a = sample[idx * (unsigned long)span + (unsigned long)ear];
+                one = a + (long)(((long long)(0 - a) * (long long)frac) >> 16);
+            } else
+                one = wav_at(sample, sampleFrames, span, ear, idx, frac, next);
+            if (looping && xf > 0 && idx + xf >= hi) {
+                unsigned long long fadeQ;
+                unsigned long long along;
+                unsigned long long head;
+                long other;
+                unsigned int t;
+
+                fadeQ = (unsigned long long)xf << 16;
+                along = v->pos - (((unsigned long long)hi << 16) - fadeQ);
+                if (along < fadeQ) {
+                    head = ((unsigned long long)lo << 16) + along;
+                    other = wav_at(sample, sampleFrames, span, ear,
+                        (unsigned long)(head >> 16),
+                        (unsigned int)(head & 0xFFFFULL),
+                        (unsigned long)(head >> 16) + 1UL);
+                    t = (unsigned int)((along << 16) / fadeQ);
+                    one = one + (long)(((long long)(other - one) * (long long)t) >> 16);
+                }
             }
+            pair[ear] = one;
         }
+        osc = pair[0];
+        if (span < 2)
+            pair[1] = pair[0];
         base = mia_phase_inc[root];
         inc = phase_inc_of(v->curNoteQ8);
         if (base == 0)
@@ -1879,7 +1920,11 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample, unsigned 
         if (looping)
             v->pos = wav_wrap(v->pos, (unsigned long long)lo << 16,
                 (unsigned long long)hi << 16, (unsigned long long)xf << 16);
-        return hold(v, osc);
+        v->lastOsc = osc;
+        v->lastOscR = pair[1];
+        if (rightOut != 0)
+            *rightOut = pair[1];
+        return osc;
     }
 }
 
@@ -2513,7 +2558,8 @@ void mia_preview(MiaEngine *e, int channel, unsigned char note)
     play_row(e, channel, &st, inst, smp, nframes, &bend, -1);
 }
 
-void mia_preview_wav(MiaEngine *e, int channel, const short *pcm, unsigned long frames)
+void mia_preview_wav(MiaEngine *e, int channel, const short *pcm,
+    unsigned long frames, int chans)
 {
     MiaStep st;
     MiaBend bend;
@@ -2524,6 +2570,7 @@ void mia_preview_wav(MiaEngine *e, int channel, const short *pcm, unsigned long 
         return;
     e->hear = pcm;
     e->hearFrames = frames;
+    e->hearChans = (unsigned char)sample_span(chans);
     e->hearCh = channel;
     memset(&st, 0, sizeof st);
     st.note = 60;
@@ -2773,32 +2820,34 @@ static unsigned int pole_q16(int hz)
     return (unsigned int)(((unsigned long long)hz << 16) / (unsigned long long)(hz + 7019));
 }
 
-static long apply_filter(MiaVoice *v, long x, int extraHz)
+static long apply_filter(MiaVoice *v, long x, int extraHz, int ear)
 {
     int mode;
     int hz;
     unsigned int a;
     long y;
+    long *mem;
 
+    mem = ear ? &v->filtYR : &v->filtY;
     mode = v->curFilt;
     if (mode != 1 && mode != 2) {
-        v->filtY = x;
+        *mem = x;
         return x;
     }
     hz = v->curCut + extraHz;
     /* 0 closes a low pass and opens a high pass. The top of the range
        does the opposite, so the filter can get out of the way. */
     if (hz <= 0) {
-        v->filtY = 0;
+        *mem = 0;
         return (mode == 1) ? 0 : x;
     }
     if (hz >= 20000) {
-        v->filtY = x;
+        *mem = x;
         return (mode == 1) ? x : 0;
     }
     a = pole_q16(hz);
-    y = v->filtY + (long)(((long long)(x - v->filtY) * (long long)a) >> 16);
-    v->filtY = y;
+    y = *mem + (long)(((long long)(x - *mem) * (long long)a) >> 16);
+    *mem = y;
     if (mode == 2)
         return x - y;
     return y;
@@ -2989,11 +3038,34 @@ static void delay_pingpong(MiaEngine *e, int c, long inL, long inR,
     e->dlyPos[c] = (pos + 1u) & (unsigned int)(MIA_DLY_LEN - 1);
 }
 
+/* Center leaves a stereo sample's image alone. Hard left keeps the left
+   ear and silences the right. Hard right does the opposite. */
+static void balance_stereo(int pan, long inL, long inR, long *outL, long *outR)
+{
+    int balL;
+    int balR;
+
+    if (pan < 0)
+        pan = 0;
+    if (pan > 255)
+        pan = 255;
+    if (pan <= 128) {
+        balL = 256;
+        balR = pan * 2;
+    } else {
+        balL = (255 - pan) * 2;
+        balR = 256;
+    }
+    *outL = mul_shr(inL, balL, 8);
+    *outR = mul_shr(inR, balR, 8);
+}
+
 void mia_render(MiaEngine *e, short *interleaved, int frames,
     MiaClockPos *pos, unsigned int tempo, unsigned int meter, int running)
 {
     const short *snap[MIA_CHANNELS];
     unsigned long snapN[MIA_CHANNELS];
+    unsigned char snapCh[MIA_CHANNELS];
     unsigned int quot;
     unsigned int rem;
     unsigned int lfoInc[MIA_PLAY_LFOS];
@@ -3014,17 +3086,22 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
 
             snap[c] = e->song->ch[c].sample;
             snapN[c] = e->song->ch[c].sampleFrames;
+            snapCh[c] = e->song->ch[c].sampleCh;
             kit = active_kit(e->song, &e->song->ch[c]);
             if (kit != 0 && kit->instrument == MIA_WAV && kit->sample != 0) {
                 snap[c] = kit->sample;
                 snapN[c] = kit->sampleFrames;
+                snapCh[c] = kit->sampleCh;
             }
             if (e->hear != 0 && c == e->hearCh && e->hearFrames > 0) {
                 snap[c] = e->hear;
                 snapN[c] = e->hearFrames;
+                snapCh[c] = e->hearChans;
             }
-            if (snap[c] == 0)
+            if (snap[c] == 0) {
                 snapN[c] = 0;
+                snapCh[c] = 1;
+            }
         }
     if (tempo < 2000u)
         tempo = 2000u;
@@ -3278,6 +3355,7 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             for (si = 0; si < ns; si++) {
             MiaVoice *v;
             long osc;
+            long oscR;
             long s;
             long sL;
             long sR;
@@ -3339,8 +3417,15 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             }
             if (bend[c].p4 != 0)
                 v->curP4 = clamp_byte(savedP4 + bend[c].p4);
-            osc = render_osc(e, v, snap[c], snapN[c]);
-            osc = apply_filter(v, osc, bend[c].cut * 40);
+            oscR = 0;
+            osc = render_osc(e, v, snap[c], snapN[c], (int)snapCh[c], &oscR);
+            if (v->inst == MIA_WAV && snapCh[c] >= 2) {
+                osc = apply_filter(v, osc, bend[c].cut * 40, 0);
+                oscR = apply_filter(v, oscR, bend[c].cut * 40, 1);
+            } else {
+                osc = apply_filter(v, osc, bend[c].cut * 40, 0);
+                oscR = osc;
+            }
             v->curNoteQ8 = savedNote;
             v->curP4 = savedP4;
             amp = clamp_byte(v->curAmp);
@@ -3352,8 +3437,16 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             gain = mia_audio_gain(amp);
             s = mul_shr(osc, v->env, 15);
             s = mul_shr(s, gain, 16);
-            sL = mul_shr(s, (long)mia_pan_l[pan], 15);
-            sR = mul_shr(s, (long)mia_pan_r[pan], 15);
+            if (v->inst == MIA_WAV && snapCh[c] >= 2) {
+                long right;
+
+                right = mul_shr(oscR, v->env, 15);
+                right = mul_shr(right, gain, 16);
+                balance_stereo(pan, s, right, &sL, &sR);
+            } else {
+                sL = mul_shr(s, (long)mia_pan_l[pan], 15);
+                sR = mul_shr(s, (long)mia_pan_r[pan], 15);
+            }
             /* Center pan on the mixer is unity, so an untouched fader
                does not change a song that was saved before the mixer. */
             mixPan = e->mixPanCur[c];
@@ -3551,7 +3644,7 @@ long mia_song_bytes(const MiaSong *song)
     if (song == 0)
         return -1;
     n = 12;
-    n += (long)MIA_CHANNELS * (53L + (long)MIA_PATTERNS * (2L + (long)MIA_MAX_ROWS * 20L));
+    n += (long)MIA_CHANNELS * (54L + (long)MIA_PATTERNS * (2L + (long)MIA_MAX_ROWS * 20L));
     n += (long)MIA_LFOS * 9;
     n += (long)MIA_ENVS * 10;
     n += MIA_GROUPS;
@@ -3562,7 +3655,7 @@ long mia_song_bytes(const MiaSong *song)
         + (long)MIA_CHAIN * 2L
         + (long)MIA_PATTERNS
         + (long)MIA_PATTERNS * (long)MIA_MAX_ROWS * 2L);
-    n += (long)MIA_KITS * (1 + 1 + 1 + 1 + 2 + 1 + 2 + 2 + 1 + 2 + 32 + 4);
+    n += (long)MIA_KITS * (1 + 1 + 1 + 1 + 2 + 1 + 2 + 2 + 1 + 2 + 32 + 4 + 1);
     n += (long)MIA_KITS * ((long)MIA_KIT_LFOS * 9L + (long)MIA_KIT_ENVS * 11L);
     n += (long)MIA_KITS * 21L;
     n += MIA_KEEP_DIR + MIA_KEEP_FILE + MIA_KEEP_DIR + MIA_KEEP_PROJ;
@@ -3572,9 +3665,9 @@ long mia_song_bytes(const MiaSong *song)
             frames = song->ch[i].sampleFrames;
         if ((long)frames > sample_cap())
             return -1;
-        if (n > 2000000000L - (long)frames * 2L)
+        if (n > 2000000000L - (long)frames * (long)sample_span(song->ch[i].sampleCh) * 2L)
             return -1;
-        n += (long)frames * 2L;
+        n += (long)frames * (long)sample_span(song->ch[i].sampleCh) * 2L;
     }
     for (i = 0; i < MIA_KITS; i++) {
         frames = 0;
@@ -3582,9 +3675,9 @@ long mia_song_bytes(const MiaSong *song)
             frames = song->kit[i].sampleFrames;
         if ((long)frames > sample_cap())
             return -1;
-        if (n > 2000000000L - (long)frames * 2L)
+        if (n > 2000000000L - (long)frames * (long)sample_span(song->kit[i].sampleCh) * 2L)
             return -1;
-        n += (long)frames * 2L;
+        n += (long)frames * (long)sample_span(song->kit[i].sampleCh) * 2L;
     }
     return n;
 }
@@ -3606,7 +3699,7 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
     n = 0;
     if (!wr_u32(dst, cap, &n, 0x4D696153UL))
         return -1;
-    if (!wr_u16(dst, cap, &n, 20))
+    if (!wr_u16(dst, cap, &n, 21))
         return -1;
     if (!wr_u8(dst, cap, &n, song->master))
         return -1;
@@ -3660,6 +3753,8 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
                 return -1;
         }
         if (!wr_u32(dst, cap, &n, frames))
+            return -1;
+        if (!wr_u8(dst, cap, &n, (unsigned char)sample_span(song->ch[i].sampleCh)))
             return -1;
         for (p = 0; p < MIA_PATTERNS; p++) {
             const MiaPattern *pat;
@@ -3753,6 +3848,7 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
         frames = 0;
         if (song->ch[i].sample != 0)
             frames = song->ch[i].sampleFrames;
+        frames *= (unsigned long)sample_span(song->ch[i].sampleCh);
         for (k = 0; k < (long)frames; k++) {
             unsigned int u;
 
@@ -3833,11 +3929,14 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
         }
         if (!wr_u32(dst, cap, &n, frames))
             return -1;
+        if (!wr_u8(dst, cap, &n, (unsigned char)sample_span(song->kit[i].sampleCh)))
+            return -1;
     }
     for (i = 0; i < MIA_KITS; i++) {
         frames = 0;
         if (song->kit[i].sample != 0)
             frames = song->kit[i].sampleFrames;
+        frames *= (unsigned long)sample_span(song->kit[i].sampleCh);
         for (k = 0; k < (long)frames; k++) {
             unsigned int u;
 
@@ -4033,7 +4132,8 @@ static int read_v11_step(const unsigned char *src, long size, long *n, MiaStep *
 }
 
 static int read_v11_channels(MiaSong *s, const unsigned char *src, long size,
-    long *n, unsigned long *framesOut, unsigned long *total, char *err, int errLen)
+    long *n, unsigned long *framesOut, unsigned long *total, int version,
+    char *err, int errLen)
 {
     int i;
     int p;
@@ -4130,9 +4230,16 @@ static int read_v11_channels(MiaSong *s, const unsigned char *src, long size,
             file_err(err, errLen, "A sample in that file is too long");
             return -1;
         }
-        if (*total > 2000000000UL - frames)
+        ch->sampleCh = 1;
+        if (version >= 21) {
+            if (!rd_u8(src, size, n, &u))
+                return rd_fail(err, errLen);
+            if (u == 2)
+                ch->sampleCh = 2;
+        }
+        if (*total > 2000000000UL - frames * (unsigned long)sample_span(ch->sampleCh))
             return rd_fail(err, errLen);
-        *total += frames;
+        *total += frames * (unsigned long)sample_span(ch->sampleCh);
         framesOut[i] = frames;
         ch->sampleFrames = frames;
         ch->sample = 0;
@@ -4215,7 +4322,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
         file_err(err, errLen, "Not a MIA SEQ file");
         return -1;
     }
-    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 20) {
+    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 21) {
         file_err(err, errLen, "That file is from a newer MIA SEQ");
         return -1;
     }
@@ -4253,7 +4360,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
     for (i = 0; i < MIA_CHANNELS; i++)
         framesOut[i] = 0;
     if (version >= 11) {
-        if (read_v11_channels(s, src, size, &n, framesOut, &total, err, errLen) != 0)
+        if (read_v11_channels(s, src, size, &n, framesOut, &total, (int)version, err, errLen) != 0)
             return -1;
         fileCh = MIA_CHANNELS;
     } else {
@@ -4333,6 +4440,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
         total += frames;
         framesOut[i] = frames;
         s->ch[i].sampleFrames = frames;
+        s->ch[i].sampleCh = 1;
         s->ch[i].sample = 0;
         rows = (version >= 3) ? MIA_MAX_ROWS : 64;
         for (r = 0; r < rows; r++) {
@@ -4572,7 +4680,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
 }
 
 int mia_song_sample_frames(const unsigned char *src, long size,
-    unsigned long *framesOut, char *err, int errLen)
+    unsigned long *framesOut, unsigned char *chansOut, char *err, int errLen)
 {
     long pcm;
     int i;
@@ -4580,8 +4688,11 @@ int mia_song_sample_frames(const unsigned char *src, long size,
 
     if (read_header(0, src, size, frames, &pcm, err, errLen) != 0)
         return -1;
-    for (i = 0; i < MIA_CHANNELS; i++)
+    for (i = 0; i < MIA_CHANNELS; i++) {
         framesOut[i] = frames[i];
+        if (chansOut != 0)
+            chansOut[i] = (unsigned char)sample_span(gParseSong.ch[i].sampleCh);
+    }
     return 0;
 }
 
@@ -4610,7 +4721,7 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
             file_err(err, errLen, "Not enough memory");
             return -1;
         }
-        for (k = 0; k < frames[i]; k++) {
+        for (k = 0; k < frames[i] * (unsigned long)sample_span(dst->ch[i].sampleCh); k++) {
             unsigned int u;
             int s16;
 
@@ -4631,6 +4742,9 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
         int p;
         int r;
         int ki;
+        int fileVer;
+
+        fileVer = (src[4] << 8) | src[5];
 
         for (ki = 0; ki < MIA_KITS; ki++)
             kitFrames[ki] = 0;
@@ -4756,9 +4870,16 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
                 return -1;
             if ((long)frames > sample_cap())
                 return -1;
+            kit->sampleCh = 1;
+            if (fileVer >= 21) {
+                if (!rd_u8(src, size, &at, &u))
+                    return -1;
+                if (u == 2)
+                    kit->sampleCh = 2;
+            }
             kit->sampleFrames = frames;
             kit->sample = 0;
-            kitFrames[ki] = frames;
+            kitFrames[ki] = frames * (unsigned long)sample_span(kit->sampleCh);
         }
         /* Samples follow every kit header, then the LFO block. Reading
            a sample inside the header loop pulls the next kit's header

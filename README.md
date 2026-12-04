@@ -25,7 +25,7 @@ make
 | `kick.wav`, `hoover.wav` | 16-bit, 44.1 kHz samples. Load one with `o` on a track or kit. |
 | `MIA SEQ`, `MIA SEQ2` | Saved songs. Open them with ctrl-O. |
 
-Samples have to be 16-bit PCM at 44.1 kHz. A project file embeds its samples, so a saved song opens with the sounds it was written with.
+Samples have to be 16-bit PCM at 44.1 kHz, mono or stereo. A stereo file keeps its left and right. A project file embeds its samples, so a saved song opens with the sounds it was written with.
 
 ## Playing
 

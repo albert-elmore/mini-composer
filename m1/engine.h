@@ -244,6 +244,7 @@ typedef struct MiaChannel {
     MiaPattern pat[MIA_PATTERNS];
     const short *sample;
     unsigned long sampleFrames;
+    unsigned char sampleCh;     /* 1 mono, 2 interleaved stereo. 0 is mono */
     char fileName[32];
 } MiaChannel;
 
@@ -261,6 +262,7 @@ typedef struct MiaKit {
     char fileName[32];
     const short *sample;
     unsigned long sampleFrames;
+    unsigned char sampleCh;     /* 1 mono, 2 interleaved stereo. 0 is mono */
     MiaLfo lfo[MIA_KIT_LFOS];
     MiaEnv env[MIA_KIT_ENVS];
     unsigned char envLfo[MIA_KIT_ENVS]; /* which LFO, when an envelope's dest is LFO depth */
@@ -339,10 +341,12 @@ typedef struct MiaVoice {
     long fadeAcc;               /* Q8 level, counts down across the sustain */
     long fadeStep;              /* subtracted from fadeAcc each sample */
     long lastOsc;
+    long lastOscR;              /* right ear, when a wav is stereo */
     int slideArm;               /* row a slide command is heading for, or -1 */
     unsigned long born;         /* order of the last note-on, for mute groups */
     int shLeft;                 /* noise sample-and-hold samples still to go */
     long filtY;                 /* one-pole filter memory */
+    long filtYR;                /* right ear, so a stereo wav keeps its image */
     int curFilt;
     int curCut;
     int home;                   /* channel this voice belongs to */
@@ -398,6 +402,7 @@ typedef struct MiaEngine {
     int envLevel[MIA_PLAY_ENVS];          /* 0..255 */
     const short *hear;          /* sample audition, or null */
     unsigned long hearFrames;
+    unsigned char hearChans;    /* 1 or 2, matching hear */
     int hearCh;
     short choL[MIA_CHANNELS][MIA_CHO_LEN];
     short choR[MIA_CHANNELS][MIA_CHO_LEN];
@@ -436,7 +441,8 @@ void mia_clock_from_anchor(MiaClockPos *pos,
     int running);
 
 void mia_preview(MiaEngine *e, int channel, unsigned char note);
-void mia_preview_wav(MiaEngine *e, int channel, const short *pcm, unsigned long frames);
+void mia_preview_wav(MiaEngine *e, int channel, const short *pcm,
+    unsigned long frames, int chans);
 unsigned long mia_heard_row(const MiaChannel *ch, unsigned long step);
 void mia_render(MiaEngine *e, short *interleaved, int frames,
     MiaClockPos *pos, unsigned int tempo, unsigned int meter, int running);
@@ -471,7 +477,7 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 20. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 21. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
@@ -483,22 +489,29 @@ int mia_db10_from_mean_square(unsigned long long meanSquare);
    Version 18 replaces that chorus with delay, depth, speed, mix,
    feedback, and width. Version 19 stores the wav root key, loop
    points, and loop crossfade. Version 20 stores the chorus switch
-   and the stereo delay.
+   and the stereo delay. Version 21 stores how many channels each
+   sample has. One channel is mono. Two channels are interleaved
+   left, right. Older files load as mono.
    Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.
-   mia_song_sample_frames fills framesOut[4] so the caller can allocate.
+   mia_song_sample_frames fills framesOut with frame counts and chansOut
+   with 1 or 2, so the caller can allocate frames * channels shorts.
    samples[i] receives that channel's PCM and may be null when the
    count is 0. Both import and export return 0 on success. */
 long mia_song_bytes(const MiaSong *song);
 int mia_song_export(const MiaSong *song, unsigned char *dst, long cap);
 int mia_song_sample_frames(const unsigned char *src, long size,
-    unsigned long *framesOut, char *err, int errLen);
+    unsigned long *framesOut, unsigned char *chansOut, char *err, int errLen);
 int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
     short **samples, char *err, int errLen);
 
 /* 0 on success. err receives a short reason. dstCap is in frames. */
+/* dst holds dstCap frames. A stereo file writes two shorts per frame,
+   interleaved left, right, so the buffer must hold dstCap * 2 shorts.
+   outChans receives 1 or 2. */
 int mia_wav_decode(const unsigned char *bytes, long size,
-    short *dst, long dstCap, long *outFrames, char *err, int errLen);
+    short *dst, long dstCap, long *outFrames, int *outChans,
+    char *err, int errLen);
 
 #endif
