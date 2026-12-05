@@ -168,6 +168,18 @@ static void expect_sample_roundtrip(void)
     song->kit[4].sampleFrames = 2;
     song->kit[4].sampleCh = 2;
     snprintf(song->projectName, sizeof song->projectName, "with samples");
+    song->ch[0].zone[3].lo = 24;
+    song->ch[0].zone[3].hi = 24;
+    song->ch[0].zone[3].root = 24;
+    song->ch[0].zone[3].drum = 1;
+    song->ch[0].zone[3].sample = trackPcm;
+    song->ch[0].zone[3].sampleFrames = 4;
+    song->ch[0].zone[3].sampleCh = 1;
+    snprintf(song->ch[0].zone[3].fileName, sizeof song->ch[0].zone[3].fileName, "kick_C1.wav");
+    snprintf(song->sampleDir, sizeof song->sampleDir, "/tmp/drums");
+    expect(mia_note_from_name("kick_C1.wav") == 24, "note C1 in the name", NULL);
+    expect(mia_note_from_name("piano_C#4.wav") == 61, "note C#4 in the name", NULL);
+    expect(mia_note_from_name("snare") == 0, "no note in the name", NULL);
     need = mia_song_bytes(song);
     buf = need > 0 ? (unsigned char *)malloc((size_t)need) : NULL;
     expect(buf != NULL && mia_song_export(song, buf, need) == 0, "sample save", NULL);
@@ -213,8 +225,26 @@ static void expect_sample_roundtrip(void)
             && back->kit[3].dlyMs == 320 && back->kit[3].dlyMix == 200,
         "delay saved", NULL);
     expect(strcmp(back->projectName, "with samples") == 0, "project name", NULL);
-    for (i = 0; i < MIA_KITS; i++)
+    expect(strcmp(back->sampleDir, "/tmp/drums") == 0, "sample folder", NULL);
+    expect(back->ch[0].zone[3].lo == 24 && back->ch[0].zone[3].hi == 24
+            && back->ch[0].zone[3].drum == 1, "zone key", NULL);
+    expect(back->ch[0].zone[3].sample != NULL && back->ch[0].zone[3].sampleFrames == 4
+            && back->ch[0].zone[3].sample[0] == 100 && back->ch[0].zone[3].sample[3] == 400,
+        "zone audio", NULL);
+    expect(strcmp(back->ch[0].zone[3].fileName, "kick_C1.wav") == 0, "zone name", NULL);
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        int z;
+
+        for (z = 0; z < MIA_ZONES; z++)
+            free((void *)back->ch[i].zone[z].sample);
+    }
+    for (i = 0; i < MIA_KITS; i++) {
+        int z;
+
         free((void *)back->kit[i].sample);
+        for (z = 0; z < MIA_ZONES; z++)
+            free((void *)back->kit[i].zone[z].sample);
+    }
     free(got[1]);
     free(got[2]);
     free(buf);
@@ -386,7 +416,12 @@ int main(void)
     k = ch_key(',');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "sine"), "comma picks the previous instrument", &screen);
+    expect(has(&screen, "pat 16"), "comma previous pattern", &screen);
+    expect(has(&screen, "scene 1"), "scene in the title", &screen);
+    k = ch_key('.');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "pat 1   "), "period next pattern", &screen);
 
     k = kind_key(KEYIN_DOWN, 0);
     k.meta = 1;
@@ -660,7 +695,11 @@ int main(void)
     k = ch_key('f');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "LP"), "low pass", &screen);
+    expect(has(&screen, "Follow playhead"), "f follows the playhead", &screen);
+    k = ch_key('f');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "Stick to cursor"), "f sticks to the cursor", &screen);
     k = ch_key('e');
     app_key(app, &k);
     app_draw(app, &screen);

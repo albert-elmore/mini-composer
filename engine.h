@@ -83,6 +83,13 @@
  *   trigger. Noise restarts at the beginning of its loop. A wav
  *   restarts at the start point selected by p4. The kit's root key
  *   is the note that plays the file at its own rate. C4 is the default.
+ *
+ * Key map
+ *   An instrument holds up to 16 samples. Each one owns a span of
+ *   notes. A span of one note plays the file at its recorded speed,
+ *   which is a drum. A wider span is pitched from the sample's root,
+ *   so one file can cover the keyboard. The narrowest span that
+ *   contains the note wins.
  */
 
 #ifndef MIA_ENGINE_H
@@ -103,6 +110,7 @@
 #define MIA_PAT_NONE 255
 #define MIA_POLY 12         /* sounding notes on one instrument */
 #define MIA_KITS 16
+#define MIA_ZONES 16        /* samples on one instrument, each with a key range */
 #define MIA_CHAIN 16
 #define MIA_RATE 44100
 #define MIA_NOISE_SECONDS 3
@@ -162,6 +170,17 @@
 #define MIA_DEST_LFO 8          /* envelope aims at one LFO's depth */
 #define MIA_DEST_LFO_RATE 9     /* envelope aims at one LFO's speed */
 #define MIA_DEST_COUNT 8
+
+typedef struct MiaZone {
+    unsigned char lo;           /* 0 is an empty slot. Otherwise the low note */
+    unsigned char hi;           /* high note. Equal to lo plays as a drum */
+    unsigned char root;         /* note that plays a chromatic sample at file speed */
+    unsigned char drum;         /* 1 is recorded speed. A one-note span is a drum */
+    char fileName[32];
+    const short *sample;
+    unsigned long sampleFrames;
+    unsigned char sampleCh;     /* 1 mono, 2 interleaved stereo */
+} MiaZone;
 
 typedef struct MiaStep {
     unsigned char note;
@@ -240,12 +259,13 @@ typedef struct MiaChannel {
     unsigned char loopPat;
     unsigned short loopLo;
     unsigned short loopHi;
-    unsigned char solo;         /* not saved. Only solo tracks reach the master */
+    unsigned char solo;         /* not saved. Blocks new notes on every other track */
     MiaPattern pat[MIA_PATTERNS];
     const short *sample;
     unsigned long sampleFrames;
     unsigned char sampleCh;     /* 1 mono, 2 interleaved stereo. 0 is mono */
     char fileName[32];
+    MiaZone zone[MIA_ZONES];
 } MiaChannel;
 
 typedef struct MiaKit {
@@ -282,6 +302,7 @@ typedef struct MiaKit {
     unsigned short wavLoopLo;   /* loop start, 0..10000, hundredths of a percent */
     unsigned short wavLoopHi;   /* loop end. At or below the start, the sample plays once */
     unsigned short wavFade;     /* loop crossfade, milliseconds */
+    MiaZone zone[MIA_ZONES];
 } MiaKit;
 
 #define MIA_KEEP_DIR 1024
@@ -303,6 +324,7 @@ typedef struct MiaSong {
     char exportName[MIA_KEEP_FILE]; /* last wav file */
     char projectDir[MIA_KEEP_DIR];  /* last project folder */
     char projectName[MIA_KEEP_PROJ];
+    char sampleDir[MIA_KEEP_DIR];   /* last folder a sample was loaded from */
 } MiaSong;
 
 typedef struct MiaVoice {
@@ -353,6 +375,10 @@ typedef struct MiaVoice {
     long decayLeft;
     long decayTotal;
     long susEnv;                /* 0..32767 level after the decay */
+    unsigned char zoneBank;     /* 0 legacy sample, 1 channel map, 2 kit map */
+    unsigned char zoneSlot;
+    unsigned char wavDrum;      /* 1 plays the file at recorded speed */
+    unsigned char wavRoot;      /* chromatic root, or 0 to use the kit root */
 } MiaVoice;
 
 /* Millibeats are Q16. err is the Bresenham remainder, 0..264599. */
@@ -423,6 +449,9 @@ extern const unsigned short mia_pan_r[256];
 extern const unsigned int mia_noise_loop[256];
 extern const unsigned short mia_log_frac[256];
 
+/* 0 when the name has no note. Otherwise the MIDI note, C4 is 60. */
+int mia_note_from_name(const char *name);
+
 int mia_wt_count(void);
 const char *mia_wt_name(int index);
 const short *mia_wt_samples(int index);
@@ -477,7 +506,7 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 21. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 22. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
@@ -489,9 +518,11 @@ int mia_db10_from_mean_square(unsigned long long meanSquare);
    Version 18 replaces that chorus with delay, depth, speed, mix,
    feedback, and width. Version 19 stores the wav root key, loop
    points, and loop crossfade. Version 20 stores the chorus switch
-   and the stereo delay. Version 21 stores how many channels each
+   and the stereo delay.    Version 21 stores how many channels each
    sample has. One channel is mono. Two channels are interleaved
    left, right. Older files load as mono.
+   Version 22 stores the sample folder and up to 16 keyed samples
+   on each track and each kit.
    Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.

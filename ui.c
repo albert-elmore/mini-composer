@@ -149,6 +149,7 @@ struct App {
     int wavCaret;              /* character under the cursor while a wav field is open */
     char projDir[PATH_MAX];    /* folder of the last opened or saved project */
     char projName[256];
+    char sampleDir[PATH_MAX];  /* folder the sample browser returns to */
     int wavPct;                /* 0..100 while a wav is writing, else -1 */
     void (*paint)(void *);
     void *paintArg;
@@ -163,7 +164,8 @@ struct App {
     int quit;
     int playKeys;
     int field;                  /* entering a value on the sequencer cell */
-    int followPlay;             /* cursor stays on the playhead */
+    int followPlay;             /* 1 scrolls with the playhead, 0 stays on the cursor */
+    int zone;                   /* sample slot on the instrument map, 0..15 */
     int backPage;               /* page under help or settings */
     int keyOct;                 /* octave of the keyboard, shown in the side panel */
     short *hearPcm;
@@ -547,9 +549,20 @@ static void clamp_cursor(App *a)
         a->col = maxCol;
 }
 
+/* The grid follows the playhead while that mode is on, and also whenever
+   the cursor has left the pattern for the side column. */
+static int view_follows(const App *a)
+{
+    if (!a->running || !on_seq(a) || a->field)
+        return 0;
+    if (a->knob >= 0)
+        return 1;
+    return a->followPlay;
+}
+
 static void reveal(App *a)
 {
-    if (a->followPlay && a->running && on_seq(a) && !a->field && a->knob < 0)
+    if (view_follows(a))
         return;
     if (a->visible < 1)
         a->visible = 1;
@@ -625,6 +638,10 @@ static void set_gate_ms(App *a, int ms)
 static void commit_digits(App *a);
 static int side_page(const App *a);
 static void launch_scene_at(App *a, int s);
+static void release_samples(MiaSong *s);
+static void audition_zone(App *a);
+static void nudge_zone_edge(App *a, int hiEdge, int dir);
+static void note_text(char *dst, int dstLen, unsigned char note);
 static int place_cmd(App *a, int kind, int arg, int keep);
 static void put_str(Screen *s, int x, int y, const char *str, int hx, int hw);
 static int piano_pc(int ch);
@@ -3849,7 +3866,9 @@ static void picker_start(App *a, int mode)
     memset(&a->pick, 0, sizeof a->pick);
     a->pick.on = 1;
     a->pick.mode = mode;
-    if (mode == PICK_DIR && a->wavDir[0] != 0)
+    if (mode == PICK_WAV && a->sampleDir[0] != 0)
+        snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->sampleDir);
+    else if (mode == PICK_DIR && a->wavDir[0] != 0)
         snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->wavDir);
     else if ((mode == PICK_SAVE || mode == PICK_OPEN) && a->projDir[0] != 0)
         snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->projDir);
@@ -3886,6 +3905,10 @@ static void enter_listed(App *a, const char *name)
     a->pick.sel = 0;
     a->pick.top = 0;
     picker_reload(a);
+    if (a->pick.mode == PICK_WAV && a->pick.dir[0] != 0) {
+        snprintf(a->sampleDir, sizeof a->sampleDir, "%s", a->pick.dir);
+        snprintf(a->song.sampleDir, sizeof a->song.sampleDir, "%s", a->pick.dir);
+    }
 }
 
 static void split_path(const char *path, char *dir, int dirLen, char *name, int nameLen)
@@ -3930,6 +3953,7 @@ static void paths_to_song(App *a)
     snprintf(a->song.exportName, sizeof a->song.exportName, "%s", a->wavName);
     snprintf(a->song.projectDir, sizeof a->song.projectDir, "%s", a->projDir);
     snprintf(a->song.projectName, sizeof a->song.projectName, "%s", a->projName);
+    snprintf(a->song.sampleDir, sizeof a->song.sampleDir, "%s", a->sampleDir);
 }
 
 static void paths_from_song(App *a)
@@ -3946,6 +3970,8 @@ static void paths_from_song(App *a)
         snprintf(a->projDir, sizeof a->projDir, "%s", a->song.projectDir);
     if (a->song.projectName[0] != 0)
         snprintf(a->projName, sizeof a->projName, "%s", a->song.projectName);
+    if (a->song.sampleDir[0] != 0)
+        snprintf(a->sampleDir, sizeof a->sampleDir, "%s", a->song.sampleDir);
 }
 
 static void write_project(App *a, const char *path)
@@ -4004,7 +4030,6 @@ static void read_project(App *a, const char *path)
     FILE *f;
     MiaSong *neu;
     short *samples[MIA_CHANNELS];
-    short *old[MIA_CHANNELS];
     unsigned long frames[MIA_CHANNELS];
     unsigned char chans[MIA_CHANNELS];
     char err[64];
@@ -4028,7 +4053,7 @@ static void read_project(App *a, const char *path)
         goto done;
     }
     size = ftell(f);
-    if (size < 32 || size > 16L * 1024L * 1024L) {
+    if (size < 32 || size > 256L * 1024L * 1024L) {
         fclose(f);
         if (size < 32)
             snprintf(err, sizeof err, "That file is empty");
@@ -4071,8 +4096,18 @@ static void read_project(App *a, const char *path)
     }
     rc = mia_song_import(neu, buf, size, samples, err, (int)sizeof err);
     if (rc != 0) {
-        for (i = 0; i < MIA_KITS; i++)
-            free((void *)neu->kit[i].sample);
+        int ki;
+        int zi;
+
+        for (ki = 0; ki < MIA_CHANNELS; ki++) {
+            for (zi = 0; zi < MIA_ZONES; zi++)
+                free((void *)neu->ch[ki].zone[zi].sample);
+        }
+        for (ki = 0; ki < MIA_KITS; ki++) {
+            free((void *)neu->kit[ki].sample);
+            for (zi = 0; zi < MIA_ZONES; zi++)
+                free((void *)neu->kit[ki].zone[zi].sample);
+        }
         free(neu);
         neu = NULL;
         if (err[0] == 0)
@@ -4087,10 +4122,7 @@ done:
         hint(a, err[0] ? err : "Could not read that file");
         return;
     }
-    for (i = 0; i < MIA_CHANNELS; i++)
-        old[i] = (short *)a->song.ch[i].sample;
-    for (i = 0; i < MIA_KITS; i++)
-        free((void *)a->song.kit[i].sample);
+    release_samples(&a->song);
     a->song = *neu;
     paths_from_song(a);
     remember_project(a, path);
@@ -4100,8 +4132,6 @@ done:
     free(neu);
     mia_engine_init(&a->engine, &a->song, a->noise);
     jam_set_tempo(&a->clock, a->song.tempo, app_now());
-    for (i = 0; i < MIA_CHANNELS; i++)
-        free(old[i]);
     a->knob = -1;
     a->digits = -1;
     a->digitN = 0;
@@ -4211,6 +4241,230 @@ static short *read_wav(const char *path, long *outFrames, int *truncated,
     return mono;
 }
 
+static int zone_filled(const MiaZone *z)
+{
+    return z != 0 && z->sample != 0 && z->sampleFrames != 0 && z->lo >= 1 && z->lo <= z->hi;
+}
+
+static int zones_any(const MiaZone *z)
+{
+    int i;
+
+    for (i = 0; i < MIA_ZONES; i++) {
+        if (zone_filled(&z[i]))
+            return 1;
+    }
+    return 0;
+}
+
+/* The map you are looking at. A kit with samples of its own wins, because
+   that is the sound the track plays. */
+static MiaZone *map_zones(App *a)
+{
+    int i;
+
+    if (on_kit(a)) {
+        i = a->kit;
+        if (i < 0 || i >= MIA_KITS)
+            i = 0;
+        return a->song.kit[i].zone;
+    }
+    i = a->ch;
+    if (i < 0 || i >= MIA_CHANNELS)
+        i = 0;
+    if (i < MIA_KITS && a->song.kit[i].instrument == MIA_WAV && zones_any(a->song.kit[i].zone))
+        return a->song.kit[i].zone;
+    return a->song.ch[i].zone;
+}
+
+static void detach_pcm(App *a, short *pcm)
+{
+    int i;
+
+    if (pcm == 0)
+        return;
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        if (a->song.ch[i].sample == pcm) {
+            a->song.ch[i].sample = 0;
+            a->song.ch[i].sampleFrames = 0;
+            a->song.ch[i].sampleCh = 0;
+            a->song.ch[i].fileName[0] = 0;
+        }
+    }
+    for (i = 0; i < MIA_KITS; i++) {
+        if (a->song.kit[i].sample == pcm) {
+            a->song.kit[i].sample = 0;
+            a->song.kit[i].sampleFrames = 0;
+            a->song.kit[i].sampleCh = 0;
+            a->song.kit[i].fileName[0] = 0;
+        }
+    }
+}
+
+static void clear_one_zone(App *a, MiaZone *z)
+{
+    short *old;
+
+    old = (short *)z->sample;
+    detach_pcm(a, old);
+    z->sample = 0;
+    z->sampleFrames = 0;
+    z->sampleCh = 0;
+    z->lo = 0;
+    z->hi = 0;
+    z->root = 0;
+    z->drum = 0;
+    z->fileName[0] = 0;
+    free(old);
+}
+
+static void clear_zone_bank(App *a, MiaZone *z)
+{
+    int i;
+
+    for (i = 0; i < MIA_ZONES; i++)
+        clear_one_zone(a, &z[i]);
+}
+
+static void place_zone(MiaZone *z, short *pcm, unsigned long frames, int chans, const char *name)
+{
+    int note;
+
+    z->sample = pcm;
+    z->sampleFrames = frames;
+    z->sampleCh = (unsigned char)(chans >= 2 ? 2 : 1);
+    memset(z->fileName, 0, sizeof z->fileName);
+    snprintf(z->fileName, sizeof z->fileName, "%s", name);
+    note = mia_note_from_name(name);
+    if (note >= 1) {
+        z->lo = z->hi = z->root = (unsigned char)note;
+        z->drum = 1;
+    } else {
+        z->lo = 1;
+        z->hi = 127;
+        z->root = 60;
+        z->drum = 0;
+    }
+}
+
+static int load_slot(const MiaZone *z, int prefer, int replace)
+{
+    int i;
+
+    if (prefer < 0 || prefer >= MIA_ZONES)
+        prefer = 0;
+    if (replace)
+        return prefer;
+    if (!zone_filled(&z[prefer]))
+        return prefer;
+    for (i = 0; i < MIA_ZONES; i++) {
+        if (!zone_filled(&z[i]))
+            return i;
+    }
+    return prefer;
+}
+
+static void nudge_zone_edge(App *a, int hiEdge, int dir)
+{
+    MiaZone *z;
+    int v;
+    char lo[8];
+    char hi[8];
+    char msg[48];
+
+    if (a->zone < 0)
+        a->zone = 0;
+    if (a->zone >= MIA_ZONES)
+        a->zone = MIA_ZONES - 1;
+    z = &map_zones(a)[a->zone];
+    if (z->lo < 1 || z->hi < z->lo) {
+        z->lo = 60;
+        z->hi = 60;
+        z->root = 60;
+        z->drum = 1;
+    }
+    if (hiEdge) {
+        v = (int)z->hi + dir;
+        if (v < (int)z->lo)
+            v = (int)z->lo;
+        if (v > 127)
+            v = 127;
+        z->hi = (unsigned char)v;
+    } else {
+        v = (int)z->lo + dir;
+        if (v < 1)
+            v = 1;
+        if (v > (int)z->hi)
+            v = (int)z->hi;
+        z->lo = (unsigned char)v;
+    }
+    z->drum = (z->lo == z->hi) ? 1 : 0;
+    if (z->root < z->lo || z->root > z->hi)
+        z->root = z->lo;
+    note_text(lo, (int)sizeof lo, z->lo);
+    note_text(hi, (int)sizeof hi, z->hi);
+    if (z->lo == z->hi)
+        snprintf(msg, sizeof msg, "Drum %s", lo);
+    else
+        snprintf(msg, sizeof msg, "Keys %s-%s", lo, hi);
+    hint(a, msg);
+}
+
+static void audition_zone(App *a)
+{
+    MiaZone *bank;
+    MiaZone *z;
+    int i;
+    int note;
+    int ch;
+
+    ch = a->ch;
+    if (on_kit(a) && a->kit >= 0 && a->kit < MIA_CHANNELS)
+        ch = a->kit;
+    if (ch < 0 || ch >= MIA_CHANNELS)
+        ch = 0;
+    bank = map_zones(a);
+    z = &bank[a->zone >= 0 && a->zone < MIA_ZONES ? a->zone : 0];
+    if (!zone_filled(z)) {
+        z = 0;
+        for (i = 0; i < MIA_ZONES; i++) {
+            if (zone_filled(&bank[i])) {
+                z = &bank[i];
+                a->zone = i;
+                break;
+            }
+        }
+    }
+    if (z == 0) {
+        const short *pcm;
+        unsigned long frames;
+        int span;
+
+        pcm = a->song.ch[ch].sample;
+        frames = a->song.ch[ch].sampleFrames;
+        span = a->song.ch[ch].sampleCh;
+        if ((pcm == 0 || frames == 0) && ch < MIA_KITS) {
+            pcm = a->song.kit[ch].sample;
+            frames = a->song.kit[ch].sampleFrames;
+            span = a->song.kit[ch].sampleCh;
+        }
+        if (pcm == 0 || frames == 0) {
+            hint(a, "No sample");
+            return;
+        }
+        mia_preview_wav(&a->engine, ch, pcm, frames, span >= 2 ? 2 : 1);
+        hint(a, "Audition");
+        return;
+    }
+    note = z->root >= 1 ? (int)z->root : (int)z->lo;
+    if (note < 1)
+        note = 60;
+    if (note > 127)
+        note = 127;
+    mia_preview(&a->engine, ch, (unsigned char)note);
+    hint(a, z->drum || z->lo == z->hi ? "Audition drum" : "Audition");
+}
+
 static void load_wav_path(App *a, const char *path)
 {
     short *mono;
@@ -4220,7 +4474,11 @@ static void load_wav_path(App *a, const char *path)
     char name[32];
     int ch;
     int chans;
-    short *old;
+    int slot;
+    int note;
+    MiaZone *bank;
+    char msg[80];
+    char noteName[8];
 
     ch = a->ch;
     chans = 1;
@@ -4231,61 +4489,82 @@ static void load_wav_path(App *a, const char *path)
         hint(a, err[0] ? err : "Could not read that wav");
         return;
     }
+    if (a->pick.dir[0] != 0) {
+        snprintf(a->sampleDir, sizeof a->sampleDir, "%s", a->pick.dir);
+        snprintf(a->song.sampleDir, sizeof a->song.sampleDir, "%s", a->pick.dir);
+    }
+    bank = map_zones(a);
+    slot = load_slot(bank, a->zone, on_ins(a) || on_kit(a));
+    clear_one_zone(a, &bank[slot]);
+    place_zone(&bank[slot], mono, (unsigned long)frames, chans, name);
+    a->zone = slot;
     if (on_kit(a)) {
-        MiaKit *kit;
-
-        kit = &a->song.kit[a->kit];
-        old = (short *)kit->sample;
-        kit->sample = mono;
-        kit->sampleFrames = (unsigned long)frames;
-        kit->sampleCh = (unsigned char)(chans >= 2 ? 2 : 1);
-        kit->instrument = MIA_WAV;
-        kit->used = 1;
-        snprintf(kit->fileName, sizeof kit->fileName, "%s", name);
-        free(old);
+        if (a->kit >= 0 && a->kit < MIA_KITS) {
+            a->song.kit[a->kit].instrument = MIA_WAV;
+            a->song.kit[a->kit].used = 1;
+        }
     } else {
-        old = (short *)a->song.ch[ch].sample;
-        a->song.ch[ch].sample = mono;
-        a->song.ch[ch].sampleFrames = (unsigned long)frames;
-        a->song.ch[ch].sampleCh = (unsigned char)(chans >= 2 ? 2 : 1);
+        if (ch < 0 || ch >= MIA_CHANNELS)
+            ch = 0;
         a->song.ch[ch].instrument = MIA_WAV;
-        snprintf(a->song.ch[ch].fileName, sizeof a->song.ch[ch].fileName, "%s", name);
-        if (ch >= 0 && ch < MIA_KITS) {
+        if (ch < MIA_KITS) {
             a->song.kit[ch].instrument = MIA_WAV;
             a->song.kit[ch].used = 1;
         }
-        free(old);
     }
     a->pick.on = 0;
     a->engine.hear = 0;
+    note = mia_note_from_name(name);
     if (truncated)
-        hint(a, "Loaded the first 30 seconds");
-    else {
-        char msg[64];
+        snprintf(msg, sizeof msg, "Loaded the first 30 seconds");
+    else if (note >= 1) {
+        note_text(noteName, (int)sizeof noteName, (unsigned char)note);
+        snprintf(msg, sizeof msg, "Loaded %s on %s", name, noteName);
+    } else
+        snprintf(msg, sizeof msg, "Loaded %s on every key", name);
+    hint(a, msg);
+}
 
-        snprintf(msg, sizeof msg, "Loaded %s", name);
-        hint(a, msg);
-    }
+static void clear_legacy(App *a, const short **sample, unsigned long *frames,
+    unsigned char *chans, char *name)
+{
+    short *old;
+
+    old = (short *)*sample;
+    *sample = 0;
+    *frames = 0;
+    if (chans != 0)
+        *chans = 0;
+    if (name != 0)
+        name[0] = 0;
+    detach_pcm(a, old);
+    free(old);
 }
 
 static void clear_wav(App *a)
 {
-    short *old;
+    int i;
 
+    if (on_ins(a)) {
+        if (a->zone < 0 || a->zone >= MIA_ZONES)
+            a->zone = 0;
+        clear_one_zone(a, &map_zones(a)[a->zone]);
+        hint(a, "Cleared sample");
+        return;
+    }
+    clear_zone_bank(a, map_zones(a));
     if (on_kit(a)) {
-        old = (short *)a->song.kit[a->kit].sample;
-        a->song.kit[a->kit].sample = NULL;
-        a->song.kit[a->kit].sampleFrames = 0;
-        a->song.kit[a->kit].sampleCh = 0;
-        a->song.kit[a->kit].fileName[0] = 0;
-        free(old);
+        i = a->kit;
+        if (i >= 0 && i < MIA_KITS && a->song.kit[i].sample != 0)
+            clear_legacy(a, &a->song.kit[i].sample, &a->song.kit[i].sampleFrames,
+                &a->song.kit[i].sampleCh, a->song.kit[i].fileName);
     } else {
-        old = (short *)a->song.ch[a->ch].sample;
-        a->song.ch[a->ch].sample = NULL;
-        a->song.ch[a->ch].sampleFrames = 0;
-        a->song.ch[a->ch].sampleCh = 0;
-        a->song.ch[a->ch].fileName[0] = 0;
-        free(old);
+        i = a->ch;
+        if (i < 0 || i >= MIA_CHANNELS)
+            i = 0;
+        if (a->song.ch[i].sample != 0)
+            clear_legacy(a, &a->song.ch[i].sample, &a->song.ch[i].sampleFrames,
+                &a->song.ch[i].sampleCh, a->song.ch[i].fileName);
     }
     hint(a, "Cleared wav");
 }
@@ -5657,35 +5936,46 @@ typedef struct {
     MiaSong song;
 } Snap;
 
+static void keep_sample(void **seen, int *n, int cap, void *p)
+{
+    int j;
+
+    if (p == 0 || *n >= cap)
+        return;
+    for (j = 0; j < *n; j++) {
+        if (seen[j] == p)
+            return;
+    }
+    seen[(*n)++] = p;
+    free(p);
+}
+
 static void release_samples(MiaSong *s)
 {
-    void *seen[MIA_CHANNELS + MIA_KITS];
+    void *seen[(MIA_CHANNELS + MIA_KITS) * (1 + MIA_ZONES)];
     int n;
     int i;
-    int j;
-    void *p;
+    int z;
 
     n = 0;
-    for (i = 0; i < MIA_CHANNELS + MIA_KITS; i++) {
-        if (i < MIA_CHANNELS)
-            p = (void *)s->ch[i].sample;
-        else
-            p = (void *)s->kit[i - MIA_CHANNELS].sample;
-        if (p == 0)
-            continue;
-        for (j = 0; j < n; j++) {
-            if (seen[j] == p)
-                break;
-        }
-        if (j < n)
-            continue;
-        seen[n++] = p;
-        free(p);
-    }
-    for (i = 0; i < MIA_CHANNELS; i++)
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]), (void *)s->ch[i].sample);
         s->ch[i].sample = 0;
-    for (i = 0; i < MIA_KITS; i++)
+        for (z = 0; z < MIA_ZONES; z++) {
+            keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]),
+                (void *)s->ch[i].zone[z].sample);
+            s->ch[i].zone[z].sample = 0;
+        }
+    }
+    for (i = 0; i < MIA_KITS; i++) {
+        keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]), (void *)s->kit[i].sample);
         s->kit[i].sample = 0;
+        for (z = 0; z < MIA_ZONES; z++) {
+            keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]),
+                (void *)s->kit[i].zone[z].sample);
+            s->kit[i].zone[z].sample = 0;
+        }
+    }
 }
 
 static short *dup_pcm(const short *src, unsigned long frames, int chans)
@@ -5728,6 +6018,38 @@ static Snap *snap_take(const MiaSong *song)
         if (song->kit[i].sample != 0 && s->song.kit[i].sample == 0) {
             s->song.kit[i].sampleFrames = 0;
             s->song.kit[i].sampleCh = 0;
+        }
+    }
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        int z;
+
+        for (z = 0; z < MIA_ZONES; z++) {
+            const MiaZone *src;
+            MiaZone *dst;
+
+            src = &song->ch[i].zone[z];
+            dst = &s->song.ch[i].zone[z];
+            dst->sample = dup_pcm(src->sample, src->sampleFrames, (int)src->sampleCh);
+            if (src->sample != 0 && dst->sample == 0) {
+                dst->sampleFrames = 0;
+                dst->sampleCh = 0;
+            }
+        }
+    }
+    for (i = 0; i < MIA_KITS; i++) {
+        int z;
+
+        for (z = 0; z < MIA_ZONES; z++) {
+            const MiaZone *src;
+            MiaZone *dst;
+
+            src = &song->kit[i].zone[z];
+            dst = &s->song.kit[i].zone[z];
+            dst->sample = dup_pcm(src->sample, src->sampleFrames, (int)src->sampleCh);
+            if (src->sample != 0 && dst->sample == 0) {
+                dst->sampleFrames = 0;
+                dst->sampleCh = 0;
+            }
         }
     }
     return s;
@@ -6463,6 +6785,23 @@ static void dispatch(App *a, const KeyIn *k)
                 goto_page(a, PAGE_WAV);
             return;
         }
+        if (!a->pick.on && (ch == 'a' || ch == 'A') && on_seq(a)) {
+            int n;
+
+            commit_digits(a);
+            n = edit_of(a)->length;
+            if (n < 1)
+                n = 1;
+            if (n > MIA_MAX_ROWS)
+                n = MIA_MAX_ROWS;
+            a->visual = 1;
+            a->visRow = 0;
+            a->row = n - 1;
+            clamp_cursor(a);
+            reveal(a);
+            hint(a, "All rows");
+            return;
+        }
         if (!a->pick.on && shift && (ch == 'c' || ch == 'v')) {
             if (ch == 'c')
                 copy_cell(a);
@@ -6521,6 +6860,12 @@ static void dispatch(App *a, const KeyIn *k)
     if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'i' || ch == 'I') && on_seq(a)) {
         a->field = 0;
         insert_below(a);
+        return;
+    }
+    if (!a->pick.on && (on_ins(a) || on_kit(a))
+            && k->kind == KEYIN_CHAR && !k->ctrl && !k->meta
+            && (ch == 'a' || ch == 'A')) {
+        audition_zone(a);
         return;
     }
     if (!a->pick.on && !(on_wav(a) && a->row == 4)
@@ -6727,8 +7072,10 @@ static void dispatch(App *a, const KeyIn *k)
         if (k->kind == KEYIN_LEFT) {
             if (k->meta)
                 nudge_knob(a, 0, -1);
-            else
+            else {
                 a->knob = -1;
+                reveal(a);
+            }
         } else if (k->kind == KEYIN_RIGHT) {
             if (k->meta)
                 nudge_knob(a, 0, 1);
@@ -6743,6 +7090,7 @@ static void dispatch(App *a, const KeyIn *k)
             a->knob = side_step(a->knob, 1);
         } else {
             a->knob = -1;
+            reveal(a);
         }
         return;
     }
@@ -6770,19 +7118,19 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
         if (ch == ',') {
-            cycle_instrument(a, -1);
+            step_pattern(a, -1);
             return;
         }
         if (ch == '.') {
-            cycle_instrument(a, 1);
+            step_pattern(a, 1);
             return;
         }
         if (ch == '<') {
-            nudge_master(a, -5);
+            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1);
             return;
         }
         if (ch == '>') {
-            nudge_master(a, 5);
+            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1);
             return;
         }
         if (k->kind == KEYIN_UP && a->helpTop > 0) {
@@ -7251,8 +7599,9 @@ static void dispatch(App *a, const KeyIn *k)
         hold_cell(a);
         return;
     }
-    if ((ch == 'f' || ch == 'F') && on_seq(a) && a->col != 0 && !shift && !k->ctrl && !k->meta) {
-        cycle_filter(a);
+    if ((ch == 'f' || ch == 'F') && !k->ctrl && !k->meta && !a->playKeys) {
+        a->followPlay = a->followPlay ? 0 : 1;
+        hint(a, a->followPlay ? "Follow playhead" : "Stick to cursor");
         return;
     }
     if ((ch == 'm' || ch == 'M') && !shift && !k->ctrl && !k->meta) {
@@ -7272,11 +7621,13 @@ static void dispatch(App *a, const KeyIn *k)
         toggle_solo(a);
         return;
     }
-    if ((ch == 'o' || ch == 'O') && (on_seq(a) || on_kit(a)) && !shift && !k->ctrl && !k->meta) {
+    if ((ch == 'o' || ch == 'O') && (on_seq(a) || on_kit(a) || on_ins(a))
+            && !shift && !k->ctrl && !k->meta) {
         picker_start(a, PICK_WAV);
         return;
     }
-    if ((ch == 'x' || ch == 'X') && (on_seq(a) || on_kit(a)) && !shift && !k->ctrl && !k->meta) {
+    if ((ch == 'x' || ch == 'X') && (on_seq(a) || on_kit(a) || on_ins(a))
+            && !shift && !k->ctrl && !k->meta) {
         clear_wav(a);
         return;
     }
@@ -7287,6 +7638,25 @@ static void dispatch(App *a, const KeyIn *k)
     }
     if ((ch == 'b' || ch == 'B') && shift && !k->ctrl && !k->meta) {
         cursor_edge(a, 1);
+        return;
+    }
+    if ((on_ins(a) || on_kit(a)) && !k->ctrl && !k->meta && (ch == '[' || ch == ']')) {
+        a->zone += (ch == ']') ? 1 : -1;
+        if (a->zone < 0)
+            a->zone = MIA_ZONES - 1;
+        if (a->zone >= MIA_ZONES)
+            a->zone = 0;
+        hint(a, "Sample slot");
+        return;
+    }
+    if ((on_ins(a) || on_kit(a)) && !k->ctrl && !k->meta
+            && (ch == ';' || ch == '\'' || ch == ':' || ch == '"')) {
+        int hiEdge;
+        int dir;
+
+        hiEdge = (ch == ':' || ch == '"');
+        dir = (ch == ';' || ch == ':') ? -1 : 1;
+        nudge_zone_edge(a, hiEdge, dir);
         return;
     }
     if (ch == '[') {
@@ -7318,19 +7688,19 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (ch == ',') {
-        cycle_instrument(a, -1);
+        step_pattern(a, -1);
         return;
     }
     if (ch == '.') {
-        cycle_instrument(a, 1);
+        step_pattern(a, 1);
         return;
     }
     if (ch == '<') {
-        nudge_master(a, -5);
+        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1);
         return;
     }
     if (ch == '>') {
-        nudge_master(a, 5);
+        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1);
         return;
     }
     if (ch == ';')
@@ -7804,6 +8174,57 @@ static void describe_ins(App *a, char *dst, int dstLen)
         g, poly, side, (int)ch->scGroup, (int)ch->scDepth);
 }
 
+static void zone_span_text(const MiaZone *z, char *dst, int n)
+{
+    char lo[12];
+    char hi[12];
+
+    if (!zone_filled(z)) {
+        snprintf(dst, (size_t)n, "--");
+        return;
+    }
+    note_text(lo, (int)sizeof lo, z->lo);
+    if (z->lo == z->hi) {
+        snprintf(dst, (size_t)n, "%s", lo);
+        return;
+    }
+    note_text(hi, (int)sizeof hi, z->hi);
+    snprintf(dst, (size_t)n, "%s-%s", lo, hi);
+}
+
+static void draw_zone_map(App *a, Screen *s, const MiaZone *zones, int x, int y0, int height)
+{
+    int i;
+    int y;
+    char span[24];
+    char line[72];
+
+    if (height < 2 || zones == 0)
+        return;
+    put_str(s, x, y0, "samples", -1, 0);
+    y = y0 + 1;
+    for (i = 0; i < MIA_ZONES && (y - y0) < height; i++) {
+        const MiaZone *z;
+        const char *kind;
+
+        z = &zones[i];
+        zone_span_text(z, span, (int)sizeof span);
+        kind = "";
+        if (zone_filled(z))
+            kind = (z->lo == z->hi) ? "drum" : "keys";
+        if (zone_filled(z))
+            snprintf(line, sizeof line, "%2d %-12s %-14.14s %s",
+                i + 1, span, z->fileName[0] ? z->fileName : "sample", kind);
+        else
+            snprintf(line, sizeof line, "%2d  --", i + 1);
+        if (i == a->zone)
+            put_str(s, x, y, line, 0, (int)strlen(line));
+        else
+            put_str(s, x, y, line, -1, 0);
+        y++;
+    }
+}
+
 static void draw_ins(App *a, Screen *s, int y0, int height)
 {
     MiaChannel *ch;
@@ -7893,11 +8314,11 @@ static void draw_ins(App *a, Screen *s, int y0, int height)
         y++;
     }
     if ((y - y0) < height)
-        put_str(s, 0, y++, "Option-left and option-right change the highlighted value.", -1, 0);
+        put_str(s, 0, y++, "A plays. [ ] slot.", -1, 0);
     if ((y - y0) < height)
-        put_str(s, 0, y++, "On track, that picks another instrument. 1-8 leaves for a channel.", -1, 0);
-    if ((y - y0) < height)
-        put_str(s, 0, y, "The step filter wins when FL is on. Tune is semitones.", -1, 0);
+        put_str(s, 0, y, "; ' low key. : \" high.", -1, 0);
+    if (s->cols >= 78)
+        draw_zone_map(a, s, map_zones(a), 36, y0, height);
 }
 
 static void draw_scene(App *a, Screen *s, int y0, int height)
@@ -8007,7 +8428,7 @@ static void put_fit(Screen *s, int x, int y, const char *str, int max)
 
 static int side_page(const App *a)
 {
-    return on_seq(a) || on_scene(a) || on_chain(a) || on_kit(a);
+    return on_seq(a) || on_scene(a) || on_chain(a) || on_kit(a) || on_ins(a);
 }
 
 static void draw_cross(App *a, Screen *s, int x, int y)
@@ -8130,6 +8551,31 @@ static void draw_status(App *a, Screen *s, int x, int y, int height)
     row += 2;
     /* A terminal cell is about twice as tall as it is wide, so 8 by 4
        reads as a square. It sits under the readout instead of inside it. */
+    if ((on_seq(a) || on_ins(a)) && a->ch >= 0 && a->ch < MIA_CHANNELS) {
+        MiaChannel *flagCh;
+
+        flagCh = &a->song.ch[a->ch];
+        if (flagCh->solo && row + 3 < y + height) {
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+            put_str(s, x, row, "  SOLO  ", 0, 8);
+            row++;
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+        }
+        if (flagCh->mute && row + 3 < y + height) {
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+            put_str(s, x, row, "  MUTE  ", 0, 8);
+            row++;
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+            put_str(s, x, row, "        ", 0, 8);
+            row++;
+        }
+    }
     if (a->playKeys && row + 3 < y + height) {
         put_str(s, x, row, "        ", 0, 8);
         row++;
@@ -8169,7 +8615,7 @@ static void follow_play(App *a)
     int top;
     unsigned long step;
 
-    if (!a->running || !on_seq(a) || a->field || a->knob >= 0)
+    if (!view_follows(a))
         return;
     ch = &a->song.ch[a->ch];
     if (ch->editPat != ch->playPat)
@@ -8182,8 +8628,6 @@ static void follow_play(App *a)
     step = mia_step_of(a->mb, ch->divIndex);
     play = (int)mia_heard_row(ch, step);
     if (play < 0 || play >= heard)
-        return;
-    if (!a->followPlay)
         return;
     top = play < 16 ? 0 : play - 15;
     if (a->visible > 0 && play >= top + a->visible)
@@ -8623,6 +9067,7 @@ static const char *help_line(int i)
         "                r writes a rest, shown as dashes. z and x change octave.",
         "                Outside an edit, p plays and does not write.",
         "An empty note is ---. An unused 3-digit value is ---, and 4 digits are ----.",
+        "ctrl-a          highlight every row of this pattern.",
         "v               highlight lines, like vim. Escape leaves the highlight.",
         "l               while highlighting, set the loop to those rows.",
         "                { starts, } ends, | is inside, * is a one-row loop.",
@@ -8635,12 +9080,14 @@ static const char *help_line(int i)
         "w LFOs   e envelopes   g the kit. n the chain.",
         "` help. ~ settings. Escape leaves help and settings.",
         "                1 to 8 and ctrl-arrows leave them too.",
-        "                Settings turns follow playhead on or off. Return toggles it.",
-        "                While it is on, the page scrolls with the playhead after step 16.",
+        "f               follow the playhead, or stick to the cursor. Press it again to swap.",
+        "                Off the pattern, in the side column, the grid follows the playhead.",
+        "                Settings shows the same switch. Return there toggles it too.",
         "                The cursor stays where you leave it. The playhead row is highlighted.",
         "ctrl-e          wav export. On that page, ctrl-e writes the file.",
         "ctrl-O open a project. ctrl-S saves. ctrl-Q quits.",
-        "o               load a sample. i and k move. j leaves. l enters. return loads.",
+        "o               load a sample. The browser reopens in the last folder.",
+        "                i and k move. j leaves. l enters. return loads. a plays.",
         "",
         "Enter edits a pattern cell. i j k l and digits change it. Return locks it.",
         "During that edit, p is piano. Notes write and the cursor moves down.",
@@ -8669,25 +9116,28 @@ static const char *help_line(int i)
         "tab             next track. Shift-tab goes back. On the LFO page, next LFO.",
         "[ ]             division. On LFO and envelope, changes the column.",
         "- =             remove or add a row. _ and + are the keyboard octave.",
-        "0  9            previous and next pattern. While running, it waits for the loop.",
+        ", .             previous and next pattern. 0 and 9 do the same.",
+        "                While running, the new pattern waits for this loop to end.",
+        "< >             previous and next scene. Each track waits for its own loop.",
         "ctrl-option-i   up 10 steps. ctrl-option-k is down 10.",
         "",
-        "s               solo this track. Press s again to unsolo it.",
+        "s               solo this track. Other tracks take no new notes.",
+        "                A note that is already sounding keeps playing. Press s again to clear it.",
         "                On a command cell, while editing, p s d b set the command.",
         "                The right panel lists these while the cursor is on C1 C2 or C3.",
-        "f               low pass, high pass, or off. Shift-digits set the cutoff.",
+        "                The filter column still changes with option-left and option-right.",
         "h               hold. On SU there is no fade. On DU the key stays down.",
         "m               mute new notes. The sounding note keeps playing.",
         "z               notes or Hz, when piano mode is off.",
         "x               clear the sample, when piano mode is off.",
         "o               open the sample list, on a track or a kit.",
         "",
-        ", .             previous and next instrument. table is the wavetable.",
+        "                The sound column still changes the instrument. table is the wavetable.",
         "                On a kit, return on shape opens the cycle list.",
         "                Choir and string cycles are at the top.",
         "                The chorus is six taps. Delay, depth, and speed move them.",
         "                Mix is dry to wet. Feedback recirculates. Width is mono to stereo.",
-        "< >             master volume by 0.05. It runs from 0.00 to 1.00.",
+        "                Master volume is the vol column. It runs from 0.00 to 1.00.",
         "; '  : \"        slide by 10 ms, or by 1 ms.",
         "space           pause, or continue from the marked step. The marker stays.",
         "ctrl-space      play from the cursor. If it is running, jump there.",
@@ -8721,6 +9171,12 @@ static const char *help_line(int i)
         "A fresh song puts pattern N on every track of scene N.",
         "",
         "g is the kit. It holds a sound, tune, voices, ADSR, and a sample.",
+        "An instrument holds 16 samples. The map is on the instrument page.",
+        "A note in the file name, such as C1 or D#3, assigns that one key.",
+        "A file with no note covers every key and plays up and down the keyboard.",
+        "[ ] pick a slot. ; and ' move the low note. : and \" move the high note.",
+        "One key is a drum, at the file's own speed. A wider span is pitched from its root.",
+        "A plays the sample under the cursor. x on that page clears that one slot.",
         "A wav has a root key. That note plays the file at its recorded speed.",
         "Loop start and loop end are percents of the file. The loop is off until the end is later.",
         "Crossfade blends the loop join, in milliseconds. 0 is a hard jump.",
@@ -9499,16 +9955,23 @@ void app_draw(App *app, Screen *screen)
         return;
     }
     mia_bar_beat(app->mb, app->meter, &bar, &beat);
-    if (app->sync)
-        snprintf(line, sizeof line,
-            "MIA SEQ 1  %s   SYNC %u.%02u bpm   meter %u   %s   bar %lu  beat %lu",
-            page_name(app), app->tempo / 100U, app->tempo % 100U, app->meter,
-            app->running ? "RUN" : "STOP", bar, beat);
-    else
-        snprintf(line, sizeof line,
-            "MIA SEQ 1  %s   LOCAL %u.%02u bpm   meter %u   %s   bar %lu  beat %lu",
-            page_name(app), app->tempo / 100U, app->tempo % 100U, app->meter,
-            app->running ? "RUN" : "STOP", bar, beat);
+    {
+        int pat;
+        int sc;
+
+        pat = (int)app->song.ch[app->ch].editPat + 1;
+        sc = app->scene + 1;
+        if (app->sync)
+            snprintf(line, sizeof line,
+                "MIA SEQ 1  %s  scene %d  pat %d   SYNC %u.%02u bpm   meter %u   %s   bar %lu  beat %lu",
+                page_name(app), sc, pat, app->tempo / 100U, app->tempo % 100U, app->meter,
+                app->running ? "RUN" : "STOP", bar, beat);
+        else
+            snprintf(line, sizeof line,
+                "MIA SEQ 1  %s  scene %d  pat %d   LOCAL %u.%02u bpm   meter %u   %s   bar %lu  beat %lu",
+                page_name(app), sc, pat, app->tempo / 100U, app->tempo % 100U, app->meter,
+                app->running ? "RUN" : "STOP", bar, beat);
+    }
     if (app->soundErr != 0) {
         size_t n;
 
@@ -9710,16 +10173,11 @@ App *app_new(void)
 
 void app_free(App *app)
 {
-    int i;
-
     if (app == NULL)
         return;
     hist_clear(app->undoHist, &app->undoN);
     hist_clear(app->redoHist, &app->redoN);
-    for (i = 0; i < MIA_CHANNELS; i++)
-        free((void *)app->song.ch[i].sample);
-    for (i = 0; i < MIA_KITS; i++)
-        free((void *)app->song.kit[i].sample);
+    release_samples(&app->song);
     free(app->hearPcm);
     free(app->noise);
     pthread_mutex_destroy(&app->mu);

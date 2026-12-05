@@ -583,6 +583,175 @@ static int sample_span(int ch)
     return ch >= 2 ? 2 : 1;
 }
 
+int mia_note_from_name(const char *name)
+{
+    int i;
+    int best;
+
+    best = 0;
+    if (name == 0)
+        return 0;
+    for (i = 0; name[i] != 0; i++) {
+        int c;
+        int pc;
+        int acc;
+        int j;
+        int oct;
+        int note;
+        int prev;
+
+        c = name[i];
+        if (c >= 'A' && c <= 'Z')
+            c = c - 'A' + 'a';
+        pc = -1;
+        if (c == 'c')
+            pc = 0;
+        else if (c == 'd')
+            pc = 2;
+        else if (c == 'e')
+            pc = 4;
+        else if (c == 'f')
+            pc = 5;
+        else if (c == 'g')
+            pc = 7;
+        else if (c == 'a')
+            pc = 9;
+        else if (c == 'b')
+            pc = 11;
+        if (pc < 0)
+            continue;
+        if (i > 0) {
+            prev = name[i - 1];
+            if ((prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z'))
+                continue;
+        }
+        j = i + 1;
+        acc = 0;
+        if (name[j] == '#') {
+            acc = 1;
+            j++;
+        } else if (name[j] == 'b' || name[j] == 'B') {
+            int n;
+
+            n = name[j + 1];
+            if ((n >= '0' && n <= '9') || n == '-') {
+                acc = -1;
+                j++;
+            }
+        }
+        if (name[j] == '-' && name[j + 1] == '1'
+                && (name[j + 2] < '0' || name[j + 2] > '9')) {
+            note = pc + acc;
+            if (note < 1)
+                note = 1;
+            if (note > 127)
+                note = 127;
+            best = note;
+            i = j + 1;
+            continue;
+        }
+        if (name[j] < '0' || name[j] > '9')
+            continue;
+        if (name[j + 1] >= '0' && name[j + 1] <= '9')
+            continue;
+        oct = name[j] - '0';
+        note = (oct + 1) * 12 + pc + acc;
+        if (note < 1 || note > 127)
+            continue;
+        best = note;
+        i = j;
+    }
+    return best;
+}
+
+static int zones_live(const MiaZone *z)
+{
+    int i;
+
+    if (z == 0)
+        return 0;
+    for (i = 0; i < MIA_ZONES; i++) {
+        if (z[i].sample != 0 && z[i].sampleFrames != 0 && z[i].lo >= 1 && z[i].lo <= z[i].hi)
+            return 1;
+    }
+    return 0;
+}
+
+/* Narrowest span wins. A later slot wins when two spans are the same width. */
+static int zone_match(const MiaZone *z, int note)
+{
+    int i;
+    int best;
+    int bestSpan;
+
+    best = -1;
+    bestSpan = 999;
+    if (z == 0 || note < 1 || note > 127)
+        return -1;
+    for (i = 0; i < MIA_ZONES; i++) {
+        int span;
+
+        if (z[i].sample == 0 || z[i].sampleFrames == 0 || z[i].lo < 1)
+            continue;
+        if (note < (int)z[i].lo || note > (int)z[i].hi)
+            continue;
+        span = (int)z[i].hi - (int)z[i].lo;
+        if (best < 0 || span < bestSpan || (span == bestSpan && i > best)) {
+            best = i;
+            bestSpan = span;
+        }
+    }
+    return best;
+}
+
+static void bind_zone(MiaEngine *e, MiaVoice *v, int note,
+    const short **sample, unsigned long *frames)
+{
+    const MiaChannel *ch;
+    const MiaKit *kit;
+    const MiaZone *bank;
+    int home;
+    int idx;
+    int bankId;
+
+    if (v == 0)
+        return;
+    v->zoneBank = 0;
+    v->zoneSlot = 0;
+    v->wavDrum = 0;
+    v->wavRoot = 0;
+    if (e == 0 || e->song == 0)
+        return;
+    home = v->home;
+    if (home < 0 || home >= MIA_CHANNELS)
+        return;
+    ch = &e->song->ch[home];
+    kit = &e->song->kit[home];
+    bank = 0;
+    bankId = 0;
+    if (kit->instrument == MIA_WAV && zones_live(kit->zone)) {
+        bank = kit->zone;
+        bankId = 2;
+    } else if (zones_live(ch->zone)
+            && !(kit->instrument == MIA_WAV && kit->sample != 0)) {
+        bank = ch->zone;
+        bankId = 1;
+    }
+    if (bank == 0)
+        return;
+    idx = zone_match(bank, note);
+    if (idx < 0)
+        return;
+    v->zoneBank = (unsigned char)bankId;
+    v->zoneSlot = (unsigned char)idx;
+    v->wavDrum = (bank[idx].lo == bank[idx].hi) ? 1 : 0;
+    v->wavRoot = bank[idx].root;
+    if (sample != 0)
+        *sample = bank[idx].sample;
+    if (frames != 0)
+        *frames = bank[idx].sampleFrames;
+}
+
 int mia_wav_decode(const unsigned char *bytes, long size,
     short *dst, long dstCap, long *outFrames, int *outChans,
     char *err, int errLen)
@@ -1501,6 +1670,8 @@ static void apply_row(MiaEngine *e, MiaVoice *v, const MiaStep *st, int inst,
         v->pos = 0;
         v->shLeft = 0;
     }
+    if (inst == MIA_WAV)
+        bind_zone(e, v, n, &sample, &sampleFrames);
     if (inst == MIA_WAV) {
         if (sample == 0 || sampleFrames == 0) {
             v->alive = 0;
@@ -1854,6 +2025,8 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample,
             hi = wav_point(sampleFrames, kit->wavLoopHi);
             xf = (unsigned long)kit->wavFade * (unsigned long)MIA_RATE / 1000UL;
         }
+        if (v->wavRoot >= 1 && v->wavRoot <= 127)
+            root = (int)v->wavRoot;
         looping = hi > lo + 1UL;
         if (looping && xf > (hi - lo) / 2UL)
             xf = (hi - lo) / 2UL;
@@ -1913,6 +2086,9 @@ static long render_osc(MiaEngine *e, MiaVoice *v, const short *sample,
             pair[1] = pair[0];
         base = mia_phase_inc[root];
         inc = phase_inc_of(v->curNoteQ8);
+        /* A one-note sample is a drum. The key chooses it and does not retune it. */
+        if (v->wavDrum)
+            inc = base;
         if (base == 0)
             v->pos += 65536ULL;
         else
@@ -2422,6 +2598,27 @@ static void play_row(MiaEngine *e, int c, const MiaStep *st, int inst,
     }
 }
 
+/* Solo blocks new notes on the other tracks. A note that is already
+   sounding keeps going, the same way mute does. */
+static int solo_blocks(const MiaEngine *e, int c)
+{
+    int s;
+    int any;
+
+    any = 0;
+    if (e == 0 || e->song == 0)
+        return 0;
+    for (s = 0; s < MIA_CHANNELS; s++) {
+        if (e->song->ch[s].solo) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any)
+        return 0;
+    return e->song->ch[c].solo ? 0 : 1;
+}
+
 static void consider_step(MiaEngine *e, int c, unsigned long mb,
     const short *sample, unsigned long sampleFrames, const MiaBend *bend,
     int *bpmOut)
@@ -2468,6 +2665,8 @@ static void consider_step(MiaEngine *e, int c, unsigned long mb,
             *bpmOut = arg;
     }
     if (ch->mute)
+        return;
+    if (solo_blocks(e, c))
         return;
     e->triggers[c] += 1;
     if (cmd_slot(&st, MIA_CMD_PROB, &arg) >= 0) {
@@ -3322,20 +3521,6 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             for (si = 0; si < MIA_POLY - 1; si++)
                 slots[ns++] = &e->poly[c][si];
             volTgt = e->song->ch[c].mixVol;
-            {
-                int s;
-                int anySolo;
-
-                anySolo = 0;
-                for (s = 0; s < MIA_CHANNELS; s++) {
-                    if (e->song->ch[s].solo) {
-                        anySolo = 1;
-                        break;
-                    }
-                }
-                if (anySolo && !e->song->ch[c].solo)
-                    volTgt = 0;
-            }
             e->mixVolCur[c] = (int)approach(e->mixVolCur[c], volTgt, 1);
             e->mixPanCur[c] = (int)approach(e->mixPanCur[c], e->song->ch[c].mixPan, 1);
             scTarget = 256;
@@ -3418,34 +3603,61 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             if (bend[c].p4 != 0)
                 v->curP4 = clamp_byte(savedP4 + bend[c].p4);
             oscR = 0;
-            osc = render_osc(e, v, snap[c], snapN[c], (int)snapCh[c], &oscR);
-            if (v->inst == MIA_WAV && snapCh[c] >= 2) {
-                osc = apply_filter(v, osc, bend[c].cut * 40, 0);
-                oscR = apply_filter(v, oscR, bend[c].cut * 40, 1);
-            } else {
-                osc = apply_filter(v, osc, bend[c].cut * 40, 0);
-                oscR = osc;
-            }
-            v->curNoteQ8 = savedNote;
-            v->curP4 = savedP4;
-            amp = clamp_byte(v->curAmp);
-            pan = clamp_byte(v->curPan);
-            if (bend[c].vol != 0)
-                amp = clamp_byte((long)amp + bend[c].vol);
-            if (bend[c].pan != 0)
-                pan = clamp_byte((long)pan + bend[c].pan);
-            gain = mia_audio_gain(amp);
-            s = mul_shr(osc, v->env, 15);
-            s = mul_shr(s, gain, 16);
-            if (v->inst == MIA_WAV && snapCh[c] >= 2) {
-                long right;
+            {
+                const short *useS;
+                unsigned long useN;
+                int useCh;
+                int home;
 
-                right = mul_shr(oscR, v->env, 15);
-                right = mul_shr(right, gain, 16);
-                balance_stereo(pan, s, right, &sL, &sR);
-            } else {
-                sL = mul_shr(s, (long)mia_pan_l[pan], 15);
-                sR = mul_shr(s, (long)mia_pan_r[pan], 15);
+                useS = snap[c];
+                useN = snapN[c];
+                useCh = snapCh[c] >= 2 ? 2 : 1;
+                home = v->home;
+                if (home < 0 || home >= MIA_CHANNELS)
+                    home = c;
+                if (v->zoneBank != 0 && e->song != 0 && v->zoneSlot < MIA_ZONES) {
+                    const MiaZone *z;
+
+                    z = (v->zoneBank == 2)
+                        ? &e->song->kit[home].zone[v->zoneSlot]
+                        : &e->song->ch[home].zone[v->zoneSlot];
+                    if (z->sample != 0 && z->sampleFrames != 0) {
+                        useS = z->sample;
+                        useN = z->sampleFrames;
+                        useCh = z->sampleCh >= 2 ? 2 : 1;
+                        v->wavDrum = (z->lo == z->hi) ? 1 : 0;
+                        v->wavRoot = z->root;
+                    }
+                }
+                osc = render_osc(e, v, useS, useN, useCh, &oscR);
+                if (v->inst == MIA_WAV && useCh >= 2) {
+                    osc = apply_filter(v, osc, bend[c].cut * 40, 0);
+                    oscR = apply_filter(v, oscR, bend[c].cut * 40, 1);
+                } else {
+                    osc = apply_filter(v, osc, bend[c].cut * 40, 0);
+                    oscR = osc;
+                }
+                v->curNoteQ8 = savedNote;
+                v->curP4 = savedP4;
+                amp = clamp_byte(v->curAmp);
+                pan = clamp_byte(v->curPan);
+                if (bend[c].vol != 0)
+                    amp = clamp_byte((long)amp + bend[c].vol);
+                if (bend[c].pan != 0)
+                    pan = clamp_byte((long)pan + bend[c].pan);
+                gain = mia_audio_gain(amp);
+                s = mul_shr(osc, v->env, 15);
+                s = mul_shr(s, gain, 16);
+                if (v->inst == MIA_WAV && useCh >= 2) {
+                    long right;
+
+                    right = mul_shr(oscR, v->env, 15);
+                    right = mul_shr(right, gain, 16);
+                    balance_stereo(pan, s, right, &sL, &sR);
+                } else {
+                    sL = mul_shr(s, (long)mia_pan_l[pan], 15);
+                    sR = mul_shr(s, (long)mia_pan_r[pan], 15);
+                }
             }
             /* Center pan on the mixer is unity, so an untouched fader
                does not change a song that was saved before the mixer. */
@@ -3630,9 +3842,148 @@ static int rd_zstr(const unsigned char *s, long size, long *n, char *dst, int le
     return 1;
 }
 
+static void file_err(char *err, int errLen, const char *msg);
+
 static long sample_cap(void)
 {
     return 30L * (long)MIA_RATE;
+}
+
+/* 4 range bytes, 32 name bytes, frame count, channel count, then the PCM. */
+static long zone_bytes(const MiaZone *z, int *tooLong)
+{
+    long frames;
+    int span;
+
+    frames = 0;
+    if (z->sample != 0)
+        frames = (long)z->sampleFrames;
+    if (frames < 0)
+        frames = 0;
+    if (frames > sample_cap()) {
+        if (tooLong != 0)
+            *tooLong = 1;
+        return 0;
+    }
+    span = sample_span(z->sampleCh);
+    return 41L + frames * (long)span * 2L;
+}
+
+static long zone_bank_bytes(const MiaZone *z, int *tooLong)
+{
+    long n;
+    int i;
+
+    n = 0;
+    for (i = 0; i < MIA_ZONES; i++) {
+        long one;
+
+        one = zone_bytes(&z[i], tooLong);
+        if (tooLong != 0 && *tooLong)
+            return 0;
+        n += one;
+    }
+    return n;
+}
+
+static int wr_zone(unsigned char *dst, long cap, long *n, const MiaZone *z)
+{
+    unsigned long frames;
+    unsigned long k;
+    int i;
+    int span;
+
+    if (!wr_u8(dst, cap, n, z->lo))
+        return 0;
+    if (!wr_u8(dst, cap, n, z->hi))
+        return 0;
+    if (!wr_u8(dst, cap, n, z->root))
+        return 0;
+    if (!wr_u8(dst, cap, n, z->drum))
+        return 0;
+    for (i = 0; i < 32; i++) {
+        if (!wr_u8(dst, cap, n, (unsigned char)z->fileName[i]))
+            return 0;
+    }
+    frames = 0;
+    if (z->sample != 0)
+        frames = z->sampleFrames;
+    if (!wr_u32(dst, cap, n, frames))
+        return 0;
+    span = frames == 0 ? 1 : sample_span(z->sampleCh);
+    if (!wr_u8(dst, cap, n, (unsigned char)span))
+        return 0;
+    frames *= (unsigned long)span;
+    for (k = 0; k < frames; k++) {
+        if (!wr_u16(dst, cap, n, (unsigned int)z->sample[k] & 0xFFFFu))
+            return 0;
+    }
+    return 1;
+}
+
+static int rd_zone(const unsigned char *src, long size, long *n, MiaZone *z,
+    char *err, int errLen)
+{
+    unsigned int u;
+    unsigned long frames;
+    unsigned long k;
+    int span;
+    int i;
+    short *pcm;
+
+    if (!rd_u8(src, size, n, &u))
+        return 0;
+    z->lo = (unsigned char)u;
+    if (!rd_u8(src, size, n, &u))
+        return 0;
+    z->hi = (unsigned char)u;
+    if (!rd_u8(src, size, n, &u))
+        return 0;
+    z->root = (unsigned char)u;
+    if (!rd_u8(src, size, n, &u))
+        return 0;
+    z->drum = u ? 1 : 0;
+    for (i = 0; i < 32; i++) {
+        if (!rd_u8(src, size, n, &u))
+            return 0;
+        z->fileName[i] = (char)u;
+    }
+    z->fileName[31] = 0;
+    if (!rd_u32(src, size, n, &frames))
+        return 0;
+    if (!rd_u8(src, size, n, &u))
+        return 0;
+    span = (u >= 2) ? 2 : 1;
+    if (frames > (unsigned long)sample_cap()) {
+        file_err(err, errLen, "A sample is too long");
+        return 0;
+    }
+    z->sample = 0;
+    z->sampleFrames = 0;
+    z->sampleCh = (unsigned char)span;
+    if (frames == 0)
+        return 1;
+    pcm = (short *)malloc(frames * (unsigned long)span * sizeof(short));
+    if (pcm == 0) {
+        file_err(err, errLen, "Not enough memory");
+        return 0;
+    }
+    for (k = 0; k < frames * (unsigned long)span; k++) {
+        int s16;
+
+        if (!rd_u16(src, size, n, &u)) {
+            free(pcm);
+            file_err(err, errLen, "That file is incomplete");
+            return 0;
+        }
+        s16 = (int)u;
+        if (s16 >= 32768)
+            s16 -= 65536;
+        pcm[k] = (short)s16;
+    }
+    z->sample = pcm;
+    z->sampleFrames = frames;
+    return 1;
 }
 
 long mia_song_bytes(const MiaSong *song)
@@ -3679,6 +4030,27 @@ long mia_song_bytes(const MiaSong *song)
             return -1;
         n += (long)frames * (long)sample_span(song->kit[i].sampleCh) * 2L;
     }
+    /* Version 22: the sample folder, then every keyed sample. */
+    n += MIA_KEEP_DIR;
+    {
+        int tooLong;
+        int b;
+        long add;
+
+        tooLong = 0;
+        for (b = 0; b < MIA_CHANNELS; b++) {
+            add = zone_bank_bytes(song->ch[b].zone, &tooLong);
+            if (tooLong || add < 0 || n > 2000000000L - add)
+                return -1;
+            n += add;
+        }
+        for (b = 0; b < MIA_KITS; b++) {
+            add = zone_bank_bytes(song->kit[b].zone, &tooLong);
+            if (tooLong || add < 0 || n > 2000000000L - add)
+                return -1;
+            n += add;
+        }
+    }
     return n;
 }
 
@@ -3699,7 +4071,7 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
     n = 0;
     if (!wr_u32(dst, cap, &n, 0x4D696153UL))
         return -1;
-    if (!wr_u16(dst, cap, &n, 21))
+    if (!wr_u16(dst, cap, &n, 22))
         return -1;
     if (!wr_u8(dst, cap, &n, song->master))
         return -1;
@@ -4029,6 +4401,20 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
         return -1;
     if (!wr_zstr(dst, cap, &n, song->projectName, MIA_KEEP_PROJ))
         return -1;
+    if (!wr_zstr(dst, cap, &n, song->sampleDir, MIA_KEEP_DIR))
+        return -1;
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        for (k = 0; k < MIA_ZONES; k++) {
+            if (!wr_zone(dst, cap, &n, &song->ch[i].zone[k]))
+                return -1;
+        }
+    }
+    for (i = 0; i < MIA_KITS; i++) {
+        for (k = 0; k < MIA_ZONES; k++) {
+            if (!wr_zone(dst, cap, &n, &song->kit[i].zone[k]))
+                return -1;
+        }
+    }
     if (n != need)
         return -1;
     return 0;
@@ -4322,7 +4708,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
         file_err(err, errLen, "Not a MIA SEQ file");
         return -1;
     }
-    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 21) {
+    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 22) {
         file_err(err, errLen, "That file is from a newer MIA SEQ");
         return -1;
     }
@@ -5106,6 +5492,32 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
                 || !rd_zstr(src, size, &at, dst->projectName, MIA_KEEP_PROJ)) {
             file_err(err, errLen, "Could not read that file");
             return -1;
+        }
+    }
+    if (size >= 6 && ((src[4] << 8) | src[5]) >= 22) {
+        int zi;
+
+        if (!rd_zstr(src, size, &at, dst->sampleDir, MIA_KEEP_DIR)) {
+            file_err(err, errLen, "Could not read that file");
+            return -1;
+        }
+        for (i = 0; i < MIA_CHANNELS; i++) {
+            for (zi = 0; zi < MIA_ZONES; zi++) {
+                if (!rd_zone(src, size, &at, &dst->ch[i].zone[zi], err, errLen)) {
+                    if (err != 0 && err[0] == 0)
+                        file_err(err, errLen, "Could not read that file");
+                    return -1;
+                }
+            }
+        }
+        for (i = 0; i < MIA_KITS; i++) {
+            for (zi = 0; zi < MIA_ZONES; zi++) {
+                if (!rd_zone(src, size, &at, &dst->kit[i].zone[zi], err, errLen)) {
+                    if (err != 0 && err[0] == 0)
+                        file_err(err, errLen, "Could not read that file");
+                    return -1;
+                }
+            }
         }
     }
     adopt_track_kits(dst);
