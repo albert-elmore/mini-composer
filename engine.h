@@ -259,7 +259,7 @@ typedef struct MiaChannel {
     unsigned char loopPat;
     unsigned short loopLo;
     unsigned short loopHi;
-    unsigned char solo;         /* not saved. Blocks new notes on every other track */
+    unsigned char solo;         /* blocks new notes on every other track. The scene table is saved */
     MiaPattern pat[MIA_PATTERNS];
     const short *sample;
     unsigned long sampleFrames;
@@ -319,6 +319,8 @@ typedef struct MiaSong {
     unsigned char groupPoly[MIA_GROUPS];          /* voices allowed in mute group 1..8 */
     unsigned char scenePat[MIA_SCENES][MIA_CHANNELS]; /* pattern index per track */
     unsigned char curScene;     /* scene last launched, 0..15 */
+    unsigned char sceneMute[MIA_SCENES][MIA_CHANNELS]; /* mute for each scene */
+    unsigned char sceneSolo[MIA_SCENES][MIA_CHANNELS]; /* solo for each scene */
     MiaKit kit[MIA_KITS];
     char exportDir[MIA_KEEP_DIR];   /* last wav folder */
     char exportName[MIA_KEEP_FILE]; /* last wav file */
@@ -506,7 +508,7 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 22. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 23. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
@@ -523,6 +525,8 @@ int mia_db10_from_mean_square(unsigned long long meanSquare);
    left, right. Older files load as mono.
    Version 22 stores the sample folder and up to 16 keyed samples
    on each track and each kit.
+   Version 23 stores mute and solo for every scene. Older files
+   keep the saved mute on every scene. Solo starts off.
    Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.

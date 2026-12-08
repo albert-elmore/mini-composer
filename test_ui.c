@@ -576,11 +576,11 @@ int main(void)
 
     k = ctrl_key('s');
     app_key(app, &k);
-    k = kind_key(KEYIN_RETURN, 0);
+    k = ctrl_key('s');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "Saved"), "saved hint", &screen);
-    expect(access("MIA SEQ", R_OK) == 0, "project file", NULL);
+    expect(access("new-project", R_OK) == 0, "project file", NULL);
 
     k = ctrl_key('s');
     app_key(app, &k);
@@ -588,10 +588,28 @@ int main(void)
     app_key(app, &k);
     k = kind_key(KEYIN_UP, 0);
     app_key(app, &k);
-    k = kind_key(KEYIN_RETURN, 0);
+    k = ctrl_key('s');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "Saved"), "save from the name", &screen);
+
+    k = ctrl_key('s');
+    app_key(app, &k);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "Editing"), "return edits the save name", &screen);
+    k = ch_key('z');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "new-projectz"), "save name takes a letter", &screen);
+    k = kind_key(KEYIN_RETURN, 0);
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "Moving"), "return leaves the save name", &screen);
+    expect(access("new-projectz", R_OK) != 0, "leaving the name does not write", NULL);
+    k = kind_key(KEYIN_ESCAPE, 0);
+    app_key(app, &k);
 
     k = kind_key(KEYIN_RETURN, 0);
     app_key(app, &k);
@@ -616,6 +634,29 @@ int main(void)
     expect(has(&screen, "Opened"), "opened hint", &screen);
     expect(has(&screen, "E4"), "project restored", &screen);
     expect(has(&screen, "61.00"), "tempo restored", &screen);
+
+    k = ch_key('m');
+    app_key(app, &k);
+    k = ch_key('s');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "MUTE"), "mute on scene 1", &screen);
+    expect(has(&screen, "SOLO"), "solo on scene 1", &screen);
+    k = ch_key('>');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "scene  2"), "next scene", &screen);
+    expect(!has(&screen, "MUTE"), "scene 2 is not muted", &screen);
+    expect(!has(&screen, "SOLO"), "scene 2 is not solo", &screen);
+    k = ch_key('<');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "MUTE"), "mute returns with the scene", &screen);
+    expect(has(&screen, "SOLO"), "solo returns with the scene", &screen);
+    k = ch_key('m');
+    app_key(app, &k);
+    k = ch_key('s');
+    app_key(app, &k);
 
     k = ch_key(']');
     app_key(app, &k);
@@ -645,6 +686,20 @@ int main(void)
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "2 CH2"), "down from a kit is its track", &screen);
+    k = ctrl_key('k');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "SCENE"), "scene under track 2", &screen);
+    k = ctrl_key('k');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "CHAIN"), "chain under scene", &screen);
+    k = ctrl_key('i');
+    app_key(app, &k);
+    k = ctrl_key('i');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "2 CH2"), "up from scene returns to the track", &screen);
     k = ch_key('1');
     app_key(app, &k);
 
@@ -661,6 +716,8 @@ int main(void)
     expect(has(&screen, "ctrl-9 scene"), "help scenes", &screen);
     expect(has(&screen, "Enter edits"), "help shift", &screen);
 
+    k = kind_key(KEYIN_ESCAPE, 0);
+    app_key(app, &k);
     k = ch_key('1');
     app_key(app, &k);
     for (i = 0; i < 3; i++) {
@@ -757,7 +814,7 @@ int main(void)
     expect(has(&screen, "WAV"), "wav page", &screen);
     expect(has(&screen, "tail"), "wav tail", &screen);
     expect(has(&screen, "44100"), "wav rate", &screen);
-    expect(has(&screen, "scene.wav"), "wav name", &screen);
+    expect(has(&screen, "wav-export.wav"), "wav name", &screen);
     k = kind_key(KEYIN_RETURN, 0);
     app_key(app, &k);
     k = ch_key('4');
@@ -779,8 +836,8 @@ int main(void)
     k = ch_key('i');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "scene.wav"), "i leaves the file name", &screen);
-    expect(!has(&screen, "scene.wavi"), "i is not typed into the name", &screen);
+    expect(has(&screen, "wav-export.wav"), "i leaves the file name", &screen);
+    expect(!has(&screen, "wav-export.wavi"), "i is not typed into the name", &screen);
     k = ch_key('k');
     app_key(app, &k);
     k = kind_key(KEYIN_RETURN, 0);
@@ -788,18 +845,18 @@ int main(void)
     k = ch_key('r');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "scene.wavr"), "wav name takes r", &screen);
+    expect(has(&screen, "wav-export.wavr"), "wav name takes r", &screen);
     k = kind_key(KEYIN_DELETE, 0);
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "scene.wav"), "delete removes the typed letter", &screen);
-    expect(!has(&screen, "scene.wavr"), "the extra letter is gone", &screen);
+    expect(has(&screen, "wav-export.wav"), "delete removes the typed letter", &screen);
+    expect(!has(&screen, "wav-export.wavr"), "the extra letter is gone", &screen);
     k = kind_key(KEYIN_RETURN, 0);
     app_key(app, &k);
     k = ch_key('i');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(!has(&screen, "scene.wavi"), "return leaves the file name", &screen);
+    expect(!has(&screen, "wav-export.wavi"), "return leaves the file name", &screen);
     k = ctrl_key('e');
     app_key(app, &k);
     app_draw(app, &screen);
@@ -808,7 +865,7 @@ int main(void)
         FILE *fp;
         unsigned char hdr[12];
 
-        fp = fopen("scene.wav", "rb");
+        fp = fopen("wav-export.wav", "rb");
         expect(fp != NULL, "wav file", NULL);
         if (fp != NULL) {
             expect(fread(hdr, 1, 12, fp) == 12, "wav header", NULL);
@@ -817,9 +874,10 @@ int main(void)
             fclose(fp);
         }
     }
-    k = ch_key('i');
-    k.ctrl = 1;
+    k = kind_key(KEYIN_ESCAPE, 0);
     app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "SCENE"), "escape leaves wav", &screen);
     k = ch_key('1');
     app_key(app, &k);
     k = ch_key('9');
@@ -835,7 +893,12 @@ int main(void)
     k = kind_key(KEYIN_DELETE, 0);
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "16 steps"), "shift-delete removes the step", &screen);
+    expect(has(&screen, "17 steps"), "delete leaves the row", &screen);
+    k = kind_key(KEYIN_DELETE, 1);
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "17 steps"), "shift-delete keeps the row", &screen);
+    expect(has(&screen, "Cleared"), "shift-delete clears the line", &screen);
 
     screen_close(&screen);
     screen_open(&screen, 130, 40);
@@ -863,8 +926,8 @@ int main(void)
 
     screen_close(&screen);
     app_free(app);
-    unlink("MIA SEQ");
-    unlink("scene.wav");
+    unlink("new-project");
+    unlink("wav-export.wav");
     rmdir(dir);
     if (gFail == 0) {
         printf("ok\n");

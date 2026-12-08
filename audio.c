@@ -7,9 +7,33 @@
 #include "audio.h"
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <mach/mach_time.h>
 #include <string.h>
 
 static AudioQueueRef gQueue = NULL;
+static App *gApp = NULL;
+static volatile unsigned long long gLastFill = 0;
+
+/* 250 ms, in mach ticks. A buffer is about 23 ms, so a quiet stretch
+   this long means the queue has stopped asking for sound. */
+static unsigned long long stall_ticks(void)
+{
+    static unsigned long long ticks = 0;
+    mach_timebase_info_data_t info;
+
+    if (ticks != 0)
+        return ticks;
+    info.numer = 1;
+    info.denom = 1;
+    mach_timebase_info(&info);
+    if (info.numer == 0)
+        info.numer = 1;
+    ticks = (250ULL * 1000000ULL * (unsigned long long)info.denom)
+        / (unsigned long long)info.numer;
+    if (ticks < 1)
+        ticks = 1;
+    return ticks;
+}
 
 static void fill_buffer(void *user, AudioQueueRef queue, AudioQueueBufferRef buf)
 {
@@ -17,6 +41,7 @@ static void fill_buffer(void *user, AudioQueueRef queue, AudioQueueBufferRef buf
     int frames;
 
     app = (App *)user;
+    gLastFill = mach_absolute_time();
     frames = 0;
     if (buf->mAudioDataBytesCapacity >= 4)
         frames = (int)(buf->mAudioDataBytesCapacity / 4);
@@ -46,6 +71,7 @@ int audio_start(App *app)
     fmt.mBytesPerFrame = 4;
     fmt.mBytesPerPacket = 4;
 
+    gApp = app;
     err = AudioQueueNewOutput(&fmt, fill_buffer, app, NULL, NULL, 0, &gQueue);
     if (err != noErr) {
         app_set_sound_error(app, (int)err);
@@ -80,4 +106,21 @@ void audio_stop(void)
     AudioQueueStop(gQueue, true);
     AudioQueueDispose(gQueue, true);
     gQueue = NULL;
+}
+
+void audio_keepalive(void)
+{
+    unsigned long long now;
+    unsigned long long last;
+    App *app;
+
+    if (gQueue == NULL || gApp == NULL)
+        return;
+    now = mach_absolute_time();
+    last = gLastFill;
+    if (last != 0 && now >= last && now - last < stall_ticks())
+        return;
+    app = gApp;
+    audio_stop();
+    audio_start(app);
 }

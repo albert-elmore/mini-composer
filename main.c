@@ -18,9 +18,12 @@ int main(int argc, char **argv)
             "Return edits a pattern cell. Arrows and digits change it. Return locks it.\n"
             "During that edit, p is piano. A note writes and moves down. r is a rest.\n"
             "ctrl-j k l i and ctrl-arrows walk the page map. On a pattern, option-i inserts a line.\n"
-            "` is help. ~ is settings. Escape leaves help and settings.\n"
-            "ctrl-e is wav export. g the kit. w its LFOs, e its envelopes, n the chain.\n"
+            "` is help. Escape leaves it. ~ is settings. Escape leaves settings.\n"
+            "ctrl-e opens wav export. Escape leaves it. g the kit. w its LFOs, e its envelopes, n the chain.\n"
             "Space continues from the marker. Ctrl-space starts at the cursor.\n"
+            "Delete clears a field. Shift-delete clears the line.\n"
+            "< and > change scene. Mute and solo stay with that scene.\n"
+            "ctrl-S opens save. Return edits the name, return leaves it, ctrl-S writes it.\n"
             "ctrl-O opens, ctrl-S saves, ctrl-Q quits.\n");
         return 0;
     }

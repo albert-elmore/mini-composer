@@ -89,6 +89,8 @@ typedef struct Picker {
     char dir[PATH_MAX];
     char text[256];
     int focusName;
+    int editing;            /* 1 while the save name takes letters */
+    int caret;
     Ent ents[PICK_MAX];
     int count;
     int sel;
@@ -166,7 +168,9 @@ struct App {
     int field;                  /* entering a value on the sequencer cell */
     int followPlay;             /* 1 scrolls with the playhead, 0 stays on the cursor */
     int zone;                   /* sample slot on the instrument map, 0..15 */
-    int backPage;               /* page under help or settings */
+    int backPage;               /* page under settings */
+    int helpBack;               /* page under help */
+    int wavBack;                /* page under wav export */
     int keyOct;                 /* octave of the keyboard, shown in the side panel */
     short *hearPcm;
     unsigned long hearFrames;
@@ -638,6 +642,10 @@ static void set_gate_ms(App *a, int ms)
 static void commit_digits(App *a);
 static int side_page(const App *a);
 static void launch_scene_at(App *a, int s);
+static void goto_page(App *a, int page);
+static void store_scene_mix(App *a);
+static void load_scene_mix(App *a);
+static int wav_cursor_on(const App *a);
 static void release_samples(MiaSong *s);
 static void audition_zone(App *a);
 static void nudge_zone_edge(App *a, int hiEdge, int dir);
@@ -2684,6 +2692,7 @@ static void toggle_mute(App *a)
     if (ch < 0 || ch >= MIA_CHANNELS)
         ch = 0;
     a->song.ch[ch].mute = a->song.ch[ch].mute ? 0 : 1;
+    store_scene_mix(a);
     hint(a, a->song.ch[ch].mute ? "Triggers muted" : "Triggers on");
 }
 
@@ -2730,6 +2739,7 @@ static void toggle_solo(App *a)
         return;
     ch = &a->song.ch[a->ch];
     ch->solo = ch->solo ? 0 : 1;
+    store_scene_mix(a);
     hint(a, ch->solo ? "Solo" : "Solo off");
 }
 
@@ -3121,7 +3131,7 @@ static void wav_file_name(const App *a, char *dst, int dstLen)
 
     s = a->wavName;
     if (s[0] == 0)
-        s = "scene.wav";
+        s = "wav-export.wav";
     n = 0;
     for (i = 0; s[i] != 0 && n < dstLen - 5; i++) {
         char c;
@@ -3363,7 +3373,7 @@ static void wav_field_text(const App *a, char *dst, int cap)
     else if (a->row == 2)
         snprintf(dst, (size_t)cap, "%d", a->wavTail);
     else if (a->row == 4)
-        snprintf(dst, (size_t)cap, "%s", a->wavName[0] ? a->wavName : "scene.wav");
+        snprintf(dst, (size_t)cap, "%s", a->wavName[0] ? a->wavName : "wav-export.wav");
 }
 
 static void wav_clamp_caret(App *a)
@@ -3606,6 +3616,15 @@ static void wav_key(App *a, const KeyIn *k)
         a->field = 0;
         return;
     }
+    if (k->kind == KEYIN_ESCAPE) {
+        int back;
+
+        back = a->wavBack;
+        if (back < 0 || back == PAGE_WAV)
+            back = 0;
+        goto_page(a, back);
+        return;
+    }
     if (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN) {
         step = (k->kind == KEYIN_UP) ? 1 : -1;
         if (a->field || k->meta) {
@@ -3693,10 +3712,14 @@ static void goto_page(App *a, int page)
 {
     if (page < 0 || page == a->page)
         return;
-    if (page == PAGE_HELP || page == PAGE_SET) {
-        if (a->page != PAGE_HELP && a->page != PAGE_SET)
+    if (page == PAGE_SET) {
+        if (a->page != PAGE_HELP && a->page != PAGE_SET && a->page != PAGE_WAV)
             a->backPage = a->page;
     }
+    if (page == PAGE_HELP && a->page != PAGE_HELP)
+        a->helpBack = a->page;
+    if (page == PAGE_WAV && a->page != PAGE_WAV)
+        a->wavBack = a->page;
     commit_digits(a);
     a->page = page;
     a->knob = -1;
@@ -3719,7 +3742,7 @@ static void goto_page(App *a, int page)
         if (a->wavLoops < 1)
             a->wavLoops = 1;
         if (a->wavName[0] == 0)
-            snprintf(a->wavName, sizeof a->wavName, "scene.wav");
+            snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     }
     clamp_cursor(a);
 }
@@ -3878,7 +3901,7 @@ static void picker_start(App *a, int mode)
         if (a->projName[0] != 0)
             snprintf(a->pick.text, sizeof a->pick.text, "%s", a->projName);
         else
-            snprintf(a->pick.text, sizeof a->pick.text, "MIA SEQ");
+            snprintf(a->pick.text, sizeof a->pick.text, "new-project");
         a->pick.focusName = 1;
     }
     if (mode == PICK_DIR)
@@ -3965,7 +3988,7 @@ static void paths_from_song(App *a)
     if (a->song.exportName[0] != 0)
         snprintf(a->wavName, sizeof a->wavName, "%s", a->song.exportName);
     else
-        snprintf(a->wavName, sizeof a->wavName, "scene.wav");
+        snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     if (a->song.projectDir[0] != 0)
         snprintf(a->projDir, sizeof a->projDir, "%s", a->song.projectDir);
     if (a->song.projectName[0] != 0)
@@ -3984,6 +4007,7 @@ static void write_project(App *a, const char *path)
     char err[64];
 
     commit_digits(a);
+    store_scene_mix(a);
     a->song.tempo = (unsigned short)a->clock.tempo_x100;
     remember_project(a, path);
     paths_to_song(a);
@@ -4607,19 +4631,6 @@ static void open_current(App *a)
         read_project(a, path);
 }
 
-static void append_text(App *a, int ch)
-{
-    size_t n;
-
-    if (ch == '/' || ch < 32 || ch > 126)
-        return;
-    n = strlen(a->pick.text);
-    if (n + 1 >= sizeof a->pick.text)
-        return;
-    a->pick.text[n] = (char)ch;
-    a->pick.text[n + 1] = 0;
-}
-
 static void audition_file(App *a)
 {
     char path[PATH_MAX];
@@ -4676,13 +4687,49 @@ static void note_highlighted(App *a)
     snprintf(a->pick.text, sizeof a->pick.text, "%s", e->name);
 }
 
+static void pick_clamp_caret(App *a)
+{
+    int n;
+
+    n = (int)strlen(a->pick.text);
+    if (n < 1)
+        n = 1;
+    if (a->pick.caret < 0)
+        a->pick.caret = 0;
+    if (a->pick.caret > n - 1)
+        a->pick.caret = n - 1;
+}
+
+static void pick_begin_edit(App *a)
+{
+    a->pick.editing = 1;
+    a->pick.focusName = 1;
+    a->pick.caret = (int)strlen(a->pick.text);
+    if (a->pick.caret > 0)
+        a->pick.caret--;
+    hint(a, "Editing");
+}
+
+static void pick_end_edit(App *a)
+{
+    a->pick.editing = 0;
+    a->pick.caret = 0;
+    hint(a, "Moving");
+}
+
+static int save_editing(const App *a)
+{
+    return a->pick.mode == PICK_SAVE && a->pick.editing;
+}
+
 static void picker_key(App *a, const KeyIn *k)
 {
     int ch;
     KeyIn local;
 
     local = *k;
-    if (local.kind == KEYIN_CHAR && !local.ctrl && !local.meta) {
+    /* Letters type into the save name. i j k l navigate only when it is closed. */
+    if (local.kind == KEYIN_CHAR && !local.ctrl && !local.meta && !save_editing(a)) {
         int dir;
 
         dir = nav_dir(local.ch);
@@ -4692,10 +4739,16 @@ static void picker_key(App *a, const KeyIn *k)
     k = &local;
 
     if (k->kind == KEYIN_ESCAPE) {
+        if (save_editing(a)) {
+            pick_end_edit(a);
+            return;
+        }
         a->pick.on = 0;
         a->engine.hear = 0;
         return;
     }
+    if (save_editing(a) && (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN))
+        return;
     if (k->kind == KEYIN_UP || k->kind == KEYIN_DOWN) {
         int named;
 
@@ -4731,10 +4784,20 @@ static void picker_key(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_LEFT) {
+        if (save_editing(a)) {
+            a->pick.caret--;
+            pick_clamp_caret(a);
+            return;
+        }
         enter_listed(a, "..");
         return;
     }
     if (k->kind == KEYIN_RIGHT) {
+        if (save_editing(a)) {
+            a->pick.caret++;
+            pick_clamp_caret(a);
+            return;
+        }
         if (a->pick.sel >= 0 && a->pick.sel < a->pick.count
                 && a->pick.ents[a->pick.sel].dir)
             enter_listed(a, a->pick.ents[a->pick.sel].name);
@@ -4747,8 +4810,24 @@ static void picker_key(App *a, const KeyIn *k)
             hint(a, "Export folder");
             return;
         }
-        if (a->pick.mode == PICK_SAVE && a->pick.focusName) {
-            save_current(a);
+        if (a->pick.mode == PICK_SAVE) {
+            if (a->pick.editing) {
+                pick_end_edit(a);
+                return;
+            }
+            if (a->pick.focusName) {
+                pick_begin_edit(a);
+                return;
+            }
+            if (a->pick.sel < 0 || a->pick.sel >= a->pick.count)
+                return;
+            if (a->pick.ents[a->pick.sel].dir) {
+                enter_listed(a, a->pick.ents[a->pick.sel].name);
+                return;
+            }
+            snprintf(a->pick.text, sizeof a->pick.text, "%s", a->pick.ents[a->pick.sel].name);
+            a->pick.focusName = 1;
+            a->pick.editing = 0;
             return;
         }
         if (a->pick.sel < 0 || a->pick.sel >= a->pick.count)
@@ -4759,24 +4838,19 @@ static void picker_key(App *a, const KeyIn *k)
         }
         if (a->pick.mode == PICK_DIR)
             return;
-        if (a->pick.mode == PICK_SAVE) {
-            snprintf(a->pick.text, sizeof a->pick.text, "%s", a->pick.ents[a->pick.sel].name);
-            a->pick.focusName = 1;
-            save_current(a);
-            return;
-        }
         open_current(a);
         return;
     }
     if (k->kind == KEYIN_DELETE) {
         size_t n;
 
-        if (a->pick.mode == PICK_SAVE && a->pick.focusName) {
-            n = strlen(a->pick.text);
-            if (n > 0)
-                a->pick.text[n - 1] = 0;
+        if (save_editing(a)) {
+            wav_erase(a->pick.text, &a->pick.caret);
+            pick_clamp_caret(a);
             return;
         }
+        if (a->pick.mode == PICK_SAVE && a->pick.focusName)
+            return;
         n = strlen(a->pick.text);
         if (n > 0) {
             a->pick.text[n - 1] = 0;
@@ -4796,8 +4870,10 @@ static void picker_key(App *a, const KeyIn *k)
     if (ch < 32 || ch > 126 || k->ctrl || k->meta)
         return;
     if (a->pick.mode == PICK_SAVE) {
-        a->pick.focusName = 1;
-        append_text(a, ch);
+        if (!a->pick.editing || ch == '/')
+            return;
+        wav_insert(a->pick.text, sizeof a->pick.text, &a->pick.caret, ch);
+        pick_clamp_caret(a);
         return;
     }
 }
@@ -4836,6 +4912,34 @@ static void step_pattern(App *a, int dir)
     hint(a, msg);
 }
 
+static void store_scene_mix(App *a)
+{
+    int s;
+    int c;
+
+    s = a->scene;
+    if (s < 0 || s >= MIA_SCENES)
+        return;
+    for (c = 0; c < MIA_CHANNELS; c++) {
+        a->song.sceneMute[s][c] = a->song.ch[c].mute ? 1 : 0;
+        a->song.sceneSolo[s][c] = a->song.ch[c].solo ? 1 : 0;
+    }
+}
+
+static void load_scene_mix(App *a)
+{
+    int s;
+    int c;
+
+    s = a->scene;
+    if (s < 0 || s >= MIA_SCENES)
+        return;
+    for (c = 0; c < MIA_CHANNELS; c++) {
+        a->song.ch[c].mute = a->song.sceneMute[s][c] ? 1 : 0;
+        a->song.ch[c].solo = a->song.sceneSolo[s][c] ? 1 : 0;
+    }
+}
+
 static void launch_scene_at(App *a, int s)
 {
     int c;
@@ -4845,8 +4949,10 @@ static void launch_scene_at(App *a, int s)
         s = 0;
     if (s >= MIA_SCENES)
         s = MIA_SCENES - 1;
+    store_scene_mix(a);
     a->scene = s;
     a->song.curScene = (unsigned char)s;
+    load_scene_mix(a);
     for (c = 0; c < MIA_CHANNELS; c++)
         queue_pattern(&a->song.ch[c], (int)a->song.scenePat[s][c], a->clock.running ? 1 : 0);
     if (a->clock.running)
@@ -5180,29 +5286,6 @@ static void insert_below(App *a)
     hint(a, "Inserted");
 }
 
-static void remove_step_at(App *a, int row)
-{
-    MiaPattern *pat;
-    int n;
-
-    pat = edit_of(a);
-    n = pat->length;
-    if (n < 1)
-        n = 1;
-    if (row < 0 || row >= n)
-        return;
-    if (n <= 1) {
-        memset(&pat->step[0], 0, sizeof(MiaStep));
-        pat->length = 1;
-        return;
-    }
-    if (row < n - 1)
-        memmove(&pat->step[row], &pat->step[row + 1],
-            (size_t)(n - row - 1) * sizeof(MiaStep));
-    memset(&pat->step[n - 1], 0, sizeof(MiaStep));
-    pat->length = (unsigned short)(n - 1);
-}
-
 static void clear_line(App *a)
 {
     if (!on_seq(a))
@@ -5212,38 +5295,6 @@ static void clear_line(App *a)
         return;
     memset(&edit_of(a)->step[a->row], 0, sizeof(MiaStep));
     hint(a, "Cleared");
-}
-
-static void delete_step(App *a)
-{
-    int row;
-
-    if (!on_seq(a))
-        return;
-    commit_digits(a);
-    if (a->visual) {
-        int lo;
-        int hi;
-        int i;
-
-        lo = range_lo(a);
-        hi = range_hi(a);
-        for (i = hi; i >= lo; i--)
-            remove_step_at(a, i);
-        a->visual = 0;
-        a->row = lo;
-        clamp_cursor(a);
-        reveal(a);
-        hint(a, "Removed");
-        return;
-    }
-    row = a->row;
-    remove_step_at(a, row);
-    if (a->row >= edit_of(a)->length)
-        a->row = edit_of(a)->length - 1;
-    clamp_cursor(a);
-    reveal(a);
-    hint(a, "Removed");
 }
 
 static void clear_block(App *a)
@@ -5705,27 +5756,38 @@ static int nav_dir(int ch)
  * On a pattern, option-i inserts a line.
  * k1    k2    k3    k4   k5 k6 k7 k8
  * tr1   tr2   tr3   tr4  tr5 tr6 tr7 tr8
- * scene chain help  set  wav
+ * scene, under whichever track you are on
+ * chain, under scene
  * A kit cell is MAP_KIT plus the column. The kit holds the instrument, LFOs, and envelopes.
+ * Settings opens with ~. It is not a cell on this map.
  */
-#define MAP_ROWS 3
+#define MAP_ROWS 4
 #define MAP_COLS 8
 #define MAP_KIT 1000
 
+static int track_col(const App *a)
+{
+    int c;
+
+    c = a->ch;
+    if (c < 0)
+        c = 0;
+    if (c >= MAP_COLS)
+        c = MAP_COLS - 1;
+    return c;
+}
+
 static int page_at(int row, int col)
 {
-    static const int under[MAP_COLS] = {
-        PAGE_SCENE, PAGE_CHAIN, PAGE_HELP, PAGE_SET, PAGE_WAV,
-        -1, -1, -1
-    };
-
     if (row < 0 || col < 0 || row >= MAP_ROWS || col >= MAP_COLS)
         return -1;
     if (row == 0)
         return MAP_KIT + col;
     if (row == 1)
         return col;
-    return under[col];
+    if (row == 2)
+        return PAGE_SCENE;
+    return PAGE_CHAIN;
 }
 
 static int find_page(const App *a, int *row, int *col)
@@ -5741,6 +5803,12 @@ static int find_page(const App *a, int *row, int *col)
             c = MAP_COLS - 1;
         *row = 0;
         *col = c;
+        return 1;
+    }
+    /* Scene sits under the track you left. Chain sits under scene. */
+    if (a->page == PAGE_SCENE || a->page == PAGE_CHAIN) {
+        *row = (a->page == PAGE_SCENE) ? 2 : 3;
+        *col = track_col(a);
         return 1;
     }
     for (r = 0; r < MAP_ROWS; r++) {
@@ -5815,6 +5883,8 @@ static void neighbor_pages(const App *a, int *up, int *down, int *left, int *rig
         return;
     *up = page_at(row - 1, col);
     *down = page_at(row + 1, col);
+    if (a->page == PAGE_SCENE || a->page == PAGE_CHAIN)
+        return;
     *left = page_at(row, col - 1);
     *right = page_at(row, col + 1);
 }
@@ -5825,6 +5895,11 @@ static void move_page(App *a, int dir)
     int col;
     int next;
 
+    if ((a->page == PAGE_SCENE || a->page == PAGE_CHAIN)
+            && (dir == KEYIN_LEFT || dir == KEYIN_RIGHT)) {
+        hint(a, "Edge of the map");
+        return;
+    }
     if (!find_page(a, &row, &col)) {
         int saved;
 
@@ -6363,7 +6438,7 @@ static void new_project(App *a)
     a->wavPct = -1;
     if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
         snprintf(a->wavDir, sizeof a->wavDir, ".");
-    snprintf(a->wavName, sizeof a->wavName, "scene.wav");
+    snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     hint(a, "New project");
 }
 
@@ -6775,6 +6850,10 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
         if (ch == 's') {
+            if (a->pick.on && a->pick.mode == PICK_SAVE) {
+                save_current(a);
+                return;
+            }
             picker_start(a, PICK_SAVE);
             return;
         }
@@ -6825,11 +6904,11 @@ static void dispatch(App *a, const KeyIn *k)
                 paste_line(a);
             return;
         }
-        if (!a->pick.on && (dir = nav_dir(ch)) != 0) {
+        if (!a->pick.on && !on_wav(a) && !on_help(a) && (dir = nav_dir(ch)) != 0) {
             move_page(a, dir);
             return;
         }
-        if (!a->pick.on && !shift && ch >= '0' && ch <= '9') {
+        if (!a->pick.on && !on_wav(a) && !on_help(a) && !shift && ch >= '0' && ch <= '9') {
             goto_page(a, bank_page(ch - '0'));
             return;
         }
@@ -7040,15 +7119,15 @@ static void dispatch(App *a, const KeyIn *k)
         picker_key(a, k);
         return;
     }
-    if (!k->ctrl && !k->meta && ch == '`') {
+    if (!on_wav(a) && !k->ctrl && !k->meta && ch == '`') {
         goto_page(a, PAGE_HELP);
         return;
     }
-    if (!k->ctrl && !k->meta && ch == '~') {
+    if (!on_wav(a) && !on_help(a) && !k->ctrl && !k->meta && ch == '~') {
         goto_page(a, PAGE_SET);
         return;
     }
-    if (!(on_wav(a) && (a->row == 3 || a->row == 4))) {
+    if (!on_wav(a) && !on_help(a)) {
         page = channel_page(ch, shift || k->ctrl);
         if (page >= 0) {
             goto_page(a, page);
@@ -7094,7 +7173,16 @@ static void dispatch(App *a, const KeyIn *k)
         }
         return;
     }
-    if (on_help(a) || on_set(a)) {
+    if (on_help(a) && k->kind == KEYIN_ESCAPE) {
+        int back;
+
+        back = a->helpBack;
+        if (back < 0 || back == PAGE_HELP)
+            back = 0;
+        goto_page(a, back);
+        return;
+    }
+    if (on_set(a)) {
         if (k->kind == KEYIN_ESCAPE) {
             goto_page(a, a->backPage);
             return;
@@ -7462,8 +7550,17 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_DELETE) {
+        if (on_seq(a) && shift && !k->ctrl && !k->meta) {
+            a->field = 0;
+            if (a->visual)
+                clear_block(a);
+            else
+                clear_line(a);
+            return;
+        }
         if (on_seq(a)) {
-            delete_step(a);
+            a->field = 0;
+            clear_cell(a);
             return;
         }
         if (on_mix(a)) {
@@ -7726,7 +7823,8 @@ void app_key(App *app, const KeyIn *key)
         return;
     pthread_mutex_lock(&app->mu);
     /* The export file name is text. u and r type there, they do not undo. */
-    typingName = on_wav(app) && app->row == 4;
+    typingName = (on_wav(app) && app->row == 4)
+        || (app->pick.on && app->pick.mode == PICK_SAVE && app->pick.editing);
     undoKey = key->kind == KEYIN_CHAR && (key->ch == 'u' || key->ch == 'U')
         && !key->shift && !key->ctrl && !key->meta && !app->playKeys
         && !typingName;
@@ -9072,20 +9170,22 @@ static const char *help_line(int i)
         "l               while highlighting, set the loop to those rows.",
         "                { starts, } ends, | is inside, * is a one-row loop.",
         "ctrl-j k l i    walk the page map, including up from a pattern.",
-        "ctrl-arrows     the same walk. They also leave help and settings.",
+        "ctrl-arrows     the same walk. They also leave settings.",
         "option-i        insert a blank line under the cursor, on a pattern.",
         "                Kits are the top row. Tracks are the middle row.",
-        "                Scene, chain, help, set, and wav sit under tracks 1 to 5.",
+        "                Scene sits under every track. Chain sits under scene.",
         "ctrl-1 to 8     those tracks. ctrl-9 scene. ctrl-0 chain.",
         "w LFOs   e envelopes   g the kit. n the chain.",
-        "` help. ~ settings. Escape leaves help and settings.",
-        "                1 to 8 and ctrl-arrows leave them too.",
+        "` help. Escape leaves it. ~ settings. Escape leaves settings.",
+        "                1 to 8 and ctrl-arrows leave settings too.",
         "f               follow the playhead, or stick to the cursor. Press it again to swap.",
         "                Off the pattern, in the side column, the grid follows the playhead.",
         "                Settings shows the same switch. Return there toggles it too.",
         "                The cursor stays where you leave it. The playhead row is highlighted.",
-        "ctrl-e          wav export. On that page, ctrl-e writes the file.",
+        "ctrl-e          wav export. Escape leaves that page. ctrl-e there writes the file.",
         "ctrl-O open a project. ctrl-S saves. ctrl-Q quits.",
+        "                Return on the save name edits it. Return again leaves.",
+        "                ctrl-S again writes that file in the folder you are in.",
         "o               load a sample. The browser reopens in the last folder.",
         "                i and k move. j leaves. l enters. return loads. a plays.",
         "",
@@ -9105,7 +9205,8 @@ static const char *help_line(int i)
         "ctrl-shift-c    copy the value under the cursor.",
         "ctrl-shift-v    paste that value.",
         "option-i        insert a blank line under the cursor, on a pattern.",
-        "delete          remove the line under the cursor. The rows below move up.",
+        "delete          clear the field under the cursor.",
+        "shift-delete    clear the whole line. The row stays.",
         "option-c        clear this pattern to 8 empty steps.",
         "option-n        new project. It does not ask to save.",
         "c               copy the highlighted lines, or this line, into the block.",
@@ -9119,6 +9220,7 @@ static const char *help_line(int i)
         ", .             previous and next pattern. 0 and 9 do the same.",
         "                While running, the new pattern waits for this loop to end.",
         "< >             previous and next scene. Each track waits for its own loop.",
+        "                Mute and solo stay with that scene.",
         "ctrl-option-i   up 10 steps. ctrl-option-k is down 10.",
         "",
         "s               solo this track. Other tracks take no new notes.",
@@ -9190,7 +9292,7 @@ static const char *help_line(int i)
         "",
         "NT N2 N3 are the note and two chord notes.",
         "Attack, decay, sustain, and release are on the kit. All times 0 keeps the step envelope.",
-        "Escape leaves a highlight. Delete removes those lines.",
+        "Escape leaves a highlight. Shift-delete clears those lines.",
         "",
         "Option-i j k l still edit the field under the cursor.",
         "1 to 8 still leaves for that track.",
@@ -9215,7 +9317,7 @@ static const char *help_line(int i)
         "",
         "noise           P4 0 is 2 s. 255 is 1 ms. G9 holds one sample.",
         "pan             0 is the left ear, 128 is both, 255 is the right ear.",
-        "wav exports the current scene. Return edits scene, loops, tail, and the file.",
+        "ctrl-e opens wav export. Escape leaves it. Return edits scene, loops, tail, and the file.",
         "A cursor blinks on the character. j and l move it on a number. Return again leaves,",
         "and i and k move between the rows. The file name takes letters only while it is open.",
         "Return on the folder opens a browser, the same way saving a project does.",
@@ -9283,8 +9385,37 @@ static void draw_pick(App *a, Screen *s, int y0, int height)
     put_str(s, 0, y0, line, -1, 0);
     y = y0 + 1;
     if (a->pick.mode == PICK_SAVE && (y - y0) < height) {
+        int hx;
+        int hw;
+
         snprintf(line, sizeof line, "name   %s", a->pick.text);
-        put_str(s, 0, y, line, a->pick.focusName ? 7 : -1, a->pick.focusName ? (int)strlen(a->pick.text) : 0);
+        hx = -1;
+        hw = 0;
+        if (a->pick.focusName) {
+            if (a->pick.editing) {
+                int caret;
+                int n;
+
+                n = (int)strlen(a->pick.text);
+                caret = a->pick.caret;
+                if (n < 1)
+                    n = 1;
+                if (caret < 0)
+                    caret = 0;
+                if (caret > n - 1)
+                    caret = n - 1;
+                if (wav_cursor_on(a)) {
+                    hx = 7 + caret;
+                    hw = 1;
+                }
+            } else {
+                hx = 7;
+                hw = (int)strlen(a->pick.text);
+                if (hw < 1)
+                    hw = 1;
+            }
+        }
+        put_str(s, 0, y, line, hx, hw);
         y++;
     }
     if (a->pick.mode == PICK_DIR && (y - y0) < height) {
@@ -9856,7 +9987,7 @@ static void draw_wav(App *a, Screen *s, int y0, int height)
                 snprintf(shown, sizeof shown, "%s", dir);
             val = shown;
         } else {
-            snprintf(shown, sizeof shown, "%s", a->wavName[0] ? a->wavName : "scene.wav");
+            snprintf(shown, sizeof shown, "%s", a->wavName[0] ? a->wavName : "wav-export.wav");
             val = shown;
         }
         snprintf(line, sizeof line, "%-8s %s", label[i], val);
@@ -9895,7 +10026,7 @@ static void draw_wav(App *a, Screen *s, int y0, int height)
         y++;
     }
     if (y - y0 < height) {
-        put_str(s, 0, y, "return edits   return again leaves   ctrl-e writes", -1, 0);
+        put_str(s, 0, y, "escape leaves   return edits   return again leaves   ctrl-e writes", -1, 0);
         y++;
     }
     if (a->wavPct >= 0 && (y - y0) < height) {
@@ -10042,7 +10173,7 @@ void app_draw(App *app, Screen *screen)
             snprintf(line, sizeof line,
                 "scene %d  %d loops  tail %ds  return writes %s",
                 app->wavScene + 1, app->wavLoops, app->wavTail,
-                app->wavName[0] ? app->wavName : "scene.wav");
+                app->wavName[0] ? app->wavName : "wav-export.wav");
         else if (on_set(app))
             line[0] = 0;
         else if (on_seq(app))
@@ -10063,7 +10194,7 @@ void app_draw(App *app, Screen *screen)
         if (app->wtOn)
             snprintf(line, sizeof line, "esc closes   return keeps the cycle   letters narrow the list");
         else if (app->pick.on && app->pick.mode == PICK_SAVE)
-            snprintf(line, sizeof line, "i k move   j leaves   l enters   return saves");
+            snprintf(line, sizeof line, "return edits the name   return again leaves   ctrl-s writes");
         else if (app->pick.on && app->pick.mode == PICK_DIR)
             snprintf(line, sizeof line, "i k move   j leaves   l enters   return uses this folder");
         else if (app->pick.on && app->pick.mode == PICK_WAV)
@@ -10071,7 +10202,7 @@ void app_draw(App *app, Screen *screen)
         else if (app->pick.on)
             snprintf(line, sizeof line, "i k move   j leaves   l enters   return opens");
         else if (on_wav(app))
-            snprintf(line, sizeof line, "return edits   return again leaves   ctrl-e writes");
+            snprintf(line, sizeof line, "escape leaves   return edits   return again leaves   ctrl-e writes");
         else if (on_set(app))
             line[0] = 0;
         else
@@ -10095,7 +10226,12 @@ void app_audio_fill(App *app, short *interleaved, int frames)
 
     if (app == NULL || interleaved == NULL || frames < 1)
         return;
-    pthread_mutex_lock(&app->mu);
+    /* A blocked callback makes macOS drop the queue. Silence for one
+       buffer is better than sound that never comes back. */
+    if (pthread_mutex_trylock(&app->mu) != 0) {
+        memset(interleaved, 0, (size_t)frames * 4u);
+        return;
+    }
     now = app_now();
     anchorMb = app->clock.anchor_mb;
     anchorUs = app->clock.anchor_us;
@@ -10164,7 +10300,7 @@ App *app_new(void)
     a->wavPct = -1;
     if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
         snprintf(a->wavDir, sizeof a->wavDir, ".");
-    snprintf(a->wavName, sizeof a->wavName, "scene.wav");
+    snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     a->visible = 16;
     a->meter = 4;
     a->tempo = a->clock.tempo_x100;

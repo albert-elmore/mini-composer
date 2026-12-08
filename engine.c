@@ -4051,6 +4051,8 @@ long mia_song_bytes(const MiaSong *song)
             n += add;
         }
     }
+    /* Version 23: mute and solo for every scene. */
+    n += (long)MIA_SCENES * (long)MIA_CHANNELS * 2L;
     return n;
 }
 
@@ -4071,7 +4073,7 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
     n = 0;
     if (!wr_u32(dst, cap, &n, 0x4D696153UL))
         return -1;
-    if (!wr_u16(dst, cap, &n, 22))
+    if (!wr_u16(dst, cap, &n, 23))
         return -1;
     if (!wr_u8(dst, cap, &n, song->master))
         return -1;
@@ -4415,6 +4417,18 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
                 return -1;
         }
     }
+    for (i = 0; i < MIA_SCENES; i++) {
+        for (k = 0; k < MIA_CHANNELS; k++) {
+            if (!wr_u8(dst, cap, &n, song->sceneMute[i][k] ? 1 : 0))
+                return -1;
+        }
+    }
+    for (i = 0; i < MIA_SCENES; i++) {
+        for (k = 0; k < MIA_CHANNELS; k++) {
+            if (!wr_u8(dst, cap, &n, song->sceneSolo[i][k] ? 1 : 0))
+                return -1;
+        }
+    }
     if (n != need)
         return -1;
     return 0;
@@ -4708,7 +4722,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
         file_err(err, errLen, "Not a MIA SEQ file");
         return -1;
     }
-    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 22) {
+    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 23) {
         file_err(err, errLen, "That file is from a newer MIA SEQ");
         return -1;
     }
@@ -5518,6 +5532,42 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
                     return -1;
                 }
             }
+        }
+    }
+    if (size >= 6 && ((src[4] << 8) | src[5]) >= 23) {
+        int si;
+        int ci;
+        unsigned int flag;
+        int sc;
+
+        for (si = 0; si < MIA_SCENES; si++) {
+            for (ci = 0; ci < MIA_CHANNELS; ci++) {
+                if (!rd_u8(src, size, &at, &flag))
+                    return -1;
+                dst->sceneMute[si][ci] = flag ? 1 : 0;
+            }
+        }
+        for (si = 0; si < MIA_SCENES; si++) {
+            for (ci = 0; ci < MIA_CHANNELS; ci++) {
+                if (!rd_u8(src, size, &at, &flag))
+                    return -1;
+                dst->sceneSolo[si][ci] = flag ? 1 : 0;
+            }
+        }
+        sc = (int)dst->curScene;
+        if (sc < 0 || sc >= MIA_SCENES)
+            sc = 0;
+        for (ci = 0; ci < MIA_CHANNELS; ci++) {
+            dst->ch[ci].mute = dst->sceneMute[sc][ci];
+            dst->ch[ci].solo = dst->sceneSolo[sc][ci];
+        }
+    } else {
+        int si;
+        int ci;
+
+        for (si = 0; si < MIA_SCENES; si++) {
+            for (ci = 0; ci < MIA_CHANNELS; ci++)
+                dst->sceneMute[si][ci] = dst->ch[ci].mute ? 1 : 0;
         }
     }
     adopt_track_kits(dst);

@@ -3,6 +3,7 @@
  * Command does not reach a terminal, so ctrl-O / ctrl-S / esc-c stand in.
  */
 
+#include "audio.h"
 #include "ui.h"
 
 #include <CoreGraphics/CoreGraphics.h>
@@ -573,6 +574,7 @@ void term_run(App *app)
         int c;
         KeyIn key;
 
+        audio_keepalive();
         getmaxyx(stdscr, rows, cols);
         if (cols < 20)
             cols = 20;
