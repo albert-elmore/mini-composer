@@ -145,28 +145,28 @@ static void expect_sample_roundtrip(void)
     song->ch[2].sample = stereoPcm;
     song->ch[2].sampleFrames = 2;
     song->ch[2].sampleCh = 2;
-    song->kit[1].used = 1;
-    song->kit[1].instrument = MIA_WAV;
-    song->kit[3].used = 1;
-    song->kit[3].instrument = MIA_WAV;
-    song->kit[3].sample = kitPcm;
-    song->kit[3].sampleFrames = 3;
-    song->kit[3].sampleCh = 1;
-    song->kit[3].wavRoot = 69;
-    song->kit[3].wavLoopLo = 1000;
-    song->kit[3].wavLoopHi = 8000;
-    song->kit[3].wavFade = 12;
-    song->kit[3].choOn = 1;
-    song->kit[3].dlyOn = 1;
-    song->kit[3].dlyMs = 320;
-    song->kit[3].dlyFb = 40;
-    song->kit[3].dlyMix = 200;
-    snprintf(song->kit[3].fileName, sizeof song->kit[3].fileName, "kit.wav");
-    song->kit[4].used = 1;
-    song->kit[4].instrument = MIA_WAV;
-    song->kit[4].sample = kitStereo;
-    song->kit[4].sampleFrames = 2;
-    song->kit[4].sampleCh = 2;
+    song->kit[0][1].used = 1;
+    song->kit[0][1].instrument = MIA_WAV;
+    song->kit[0][3].used = 1;
+    song->kit[0][3].instrument = MIA_WAV;
+    song->kit[0][3].sample = kitPcm;
+    song->kit[0][3].sampleFrames = 3;
+    song->kit[0][3].sampleCh = 1;
+    song->kit[0][3].wavRoot = 69;
+    song->kit[0][3].wavLoopLo = 1000;
+    song->kit[0][3].wavLoopHi = 8000;
+    song->kit[0][3].wavFade = 12;
+    song->kit[0][3].choOn = 1;
+    song->kit[0][3].dlyOn = 1;
+    song->kit[0][3].dlyMs = 320;
+    song->kit[0][3].dlyFb = 40;
+    song->kit[0][3].dlyMix = 200;
+    snprintf(song->kit[0][3].fileName, sizeof song->kit[0][3].fileName, "kit.wav");
+    song->kit[0][4].used = 1;
+    song->kit[0][4].instrument = MIA_WAV;
+    song->kit[0][4].sample = kitStereo;
+    song->kit[0][4].sampleFrames = 2;
+    song->kit[0][4].sampleCh = 2;
     snprintf(song->projectName, sizeof song->projectName, "with samples");
     song->ch[0].zone[3].lo = 24;
     song->ch[0].zone[3].hi = 24;
@@ -210,19 +210,19 @@ static void expect_sample_roundtrip(void)
                 && back->ch[2].sample[2] == 3000 && back->ch[2].sample[3] == -4000,
             "stereo audio", NULL);
     }
-    expect(back->kit[3].sampleFrames == 3 && back->kit[3].sampleCh == 1, "kit frames", NULL);
-    expect(back->kit[3].sample != NULL
-            && back->kit[3].sample[0] == 7 && back->kit[3].sample[2] == 9,
+    expect(back->kit[0][3].sampleFrames == 3 && back->kit[0][3].sampleCh == 1, "kit frames", NULL);
+    expect(back->kit[0][3].sample != NULL
+            && back->kit[0][3].sample[0] == 7 && back->kit[0][3].sample[2] == 9,
         "kit audio", NULL);
-    expect(back->kit[4].sampleFrames == 2 && back->kit[4].sampleCh == 2
-            && back->kit[4].sample != NULL
-            && back->kit[4].sample[0] == 11 && back->kit[4].sample[1] == -22
-            && back->kit[4].sample[3] == -44,
+    expect(back->kit[0][4].sampleFrames == 2 && back->kit[0][4].sampleCh == 2
+            && back->kit[0][4].sample != NULL
+            && back->kit[0][4].sample[0] == 11 && back->kit[0][4].sample[1] == -22
+            && back->kit[0][4].sample[3] == -44,
         "kit stereo", NULL);
-    expect(back->kit[3].wavRoot == 69 && back->kit[3].wavLoopHi == 8000
-            && back->kit[3].wavFade == 12, "kit loop", NULL);
-    expect(back->kit[3].choOn == 1 && back->kit[3].dlyOn == 1
-            && back->kit[3].dlyMs == 320 && back->kit[3].dlyMix == 200,
+    expect(back->kit[0][3].wavRoot == 69 && back->kit[0][3].wavLoopHi == 8000
+            && back->kit[0][3].wavFade == 12, "kit loop", NULL);
+    expect(back->kit[0][3].choOn == 1 && back->kit[0][3].dlyOn == 1
+            && back->kit[0][3].dlyMs == 320 && back->kit[0][3].dlyMix == 200,
         "delay saved", NULL);
     expect(strcmp(back->projectName, "with samples") == 0, "project name", NULL);
     expect(strcmp(back->sampleDir, "/tmp/drums") == 0, "sample folder", NULL);
@@ -241,9 +241,9 @@ static void expect_sample_roundtrip(void)
     for (i = 0; i < MIA_KITS; i++) {
         int z;
 
-        free((void *)back->kit[i].sample);
+        free((void *)back->kit[0][i].sample);
         for (z = 0; z < MIA_ZONES; z++)
-            free((void *)back->kit[i].zone[z].sample);
+            free((void *)back->kit[0][i].zone[z].sample);
     }
     free(got[1]);
     free(got[2]);
@@ -342,9 +342,9 @@ static void expect_stereo_play(void)
     song->ch[0].sample = pcm;
     song->ch[0].sampleFrames = 64;
     song->ch[0].sampleCh = 2;
-    song->kit[0].instrument = MIA_WAV;
-    song->kit[0].adsrA = 0;
-    song->kit[0].sample = NULL;
+    song->kit[0][0].instrument = MIA_WAV;
+    song->kit[0][0].adsrA = 0;
+    song->kit[0][0].sample = NULL;
     mia_engine_init(e, song, NULL);
     mia_preview(e, 0, 60);
     memset(&pos, 0, sizeof pos);
@@ -364,6 +364,140 @@ static void expect_stereo_play(void)
     free(song);
 }
 
+/* A queued scene keeps the current mute, and the note that was already
+   sounding keeps its pitch when the next pattern starts. */
+static void expect_scene_overlap(void)
+{
+    MiaSong *song;
+    MiaEngine *e;
+    short *out;
+    MiaClockPos pos;
+    int i;
+    int tail;
+    int kept;
+
+    song = (MiaSong *)calloc(1, sizeof *song);
+    e = (MiaEngine *)calloc(1, sizeof *e);
+    out = (short *)calloc(40000, sizeof(short));
+    expect(song != NULL && e != NULL && out != NULL, "scene engine", NULL);
+    if (song == NULL || e == NULL || out == NULL) {
+        free(song);
+        free(e);
+        free(out);
+        return;
+    }
+    mia_song_init(song);
+    for (i = 0; i < MIA_CHANNELS; i++)
+        song->ch[i].pat[0].length = 1;
+    song->ch[0].pat[0].step[0].note = 60;
+    song->ch[0].pat[0].step[0].amp = 200;
+    song->ch[0].pat[0].step[0].dur = 2000;
+    song->ch[0].pat[1].step[0].note = 72;
+    song->ch[0].pat[1].step[0].amp = 200;
+    song->ch[0].pat[1].step[0].dur = 2000;
+    song->ch[0].nextPat = 1;
+    song->ch[0].nextWhen = 0;
+    song->ch[1].nextPat = 1;
+    song->ch[1].nextWhen = 0;
+    song->curScene = 1;
+    song->sceneMute[1][1] = 1;
+    song->kit[0][0].used = 1;
+    song->kit[0][0].instrument = MIA_SINE;
+    song->kit[1][0].used = 1;
+    song->kit[1][0].instrument = MIA_SQUARE;
+    mia_engine_init(e, song, NULL);
+    e->mixWait = 1;
+    e->mixWhen = 0;
+    e->mixScene = 0;
+    memset(&pos, 0, sizeof pos);
+    mia_render(e, out, 2000, &pos, 6000, 4, 1);
+    expect(e->voice[0].alive && !e->voice[0].tail, "first note is playing", NULL);
+    expect(song->ch[0].playPat == 0, "pattern waits", NULL);
+    expect(song->ch[1].mute == 0, "mute waits with the scene", NULL);
+    mia_render(e, out, 20000, &pos, 6000, 4, 1);
+    expect(song->ch[0].playPat == 1 && song->ch[0].editPat == 1, "pattern landed", NULL);
+    expect(song->ch[1].mute == 1, "mute lands with the scene", NULL);
+    expect(e->voice[0].alive && !e->voice[0].tail, "new note starts", NULL);
+    expect(e->voice[0].curNoteQ8 >= 72 * 256 && e->voice[0].curNoteQ8 < 73 * 256,
+        "new note is its own pitch", NULL);
+    expect(e->voice[0].inst == MIA_SQUARE && e->voice[0].scene == 1,
+        "new note uses the new scene", NULL);
+    tail = 0;
+    kept = 0;
+    for (i = 0; i < MIA_POLY - 1; i++) {
+        if (!e->poly[0][i].alive || !e->poly[0][i].tail)
+            continue;
+        tail = 1;
+        if (e->poly[0][i].curNoteQ8 >= 60 * 256 && e->poly[0][i].curNoteQ8 < 61 * 256
+                && e->poly[0][i].inst == MIA_SINE && e->poly[0][i].scene == 0)
+            kept = 1;
+    }
+    expect(tail && kept, "first note overlaps on its own instrument", NULL);
+    free(out);
+    free(e);
+    free(song);
+}
+
+/* The same pattern on two scenes still lets a monophonic note finish
+   on the instrument it started with. */
+static void expect_same_pattern_instruments(void)
+{
+    MiaSong *song;
+    MiaEngine *e;
+    short *out;
+    MiaClockPos pos;
+    int i;
+    int kept;
+
+    song = (MiaSong *)calloc(1, sizeof *song);
+    e = (MiaEngine *)calloc(1, sizeof *e);
+    out = (short *)calloc(40000, sizeof(short));
+    expect(song != NULL && e != NULL && out != NULL, "same-pattern engine", NULL);
+    if (song == NULL || e == NULL || out == NULL) {
+        free(song);
+        free(e);
+        free(out);
+        return;
+    }
+    mia_song_init(song);
+    song->ch[0].pat[0].length = 1;
+    song->ch[0].pat[0].step[0].note = 60;
+    song->ch[0].pat[0].step[0].amp = 200;
+    song->ch[0].pat[0].step[0].dur = 2000;
+    song->ch[0].voices = 1;
+    song->kit[0][0].used = 1;
+    song->kit[0][0].voices = 1;
+    song->kit[0][0].instrument = MIA_SINE;
+    song->kit[1][0].used = 1;
+    song->kit[1][0].voices = 1;
+    song->kit[1][0].instrument = MIA_SQUARE;
+    song->curScene = 0;
+    mia_engine_init(e, song, NULL);
+    memset(&pos, 0, sizeof pos);
+    mia_render(e, out, 2000, &pos, 6000, 4, 1);
+    expect(e->voice[0].alive && e->voice[0].inst == MIA_SINE && e->voice[0].scene == 0,
+        "mono note starts on scene 1", NULL);
+    song->curScene = 1;
+    e->mixScene = 1;
+    mia_render(e, out, 20000, &pos, 6000, 4, 1);
+    expect(e->voice[0].alive && !e->voice[0].tail && e->voice[0].inst == MIA_SQUARE
+            && e->voice[0].scene == 1,
+        "retrigger uses scene 2", NULL);
+    kept = 0;
+    for (i = 0; i < MIA_POLY - 1; i++) {
+        if (!e->poly[0][i].alive || !e->poly[0][i].tail)
+            continue;
+        if (e->poly[0][i].inst == MIA_SINE && e->poly[0][i].scene == 0
+                && e->poly[0][i].curNoteQ8 >= 60 * 256
+                && e->poly[0][i].curNoteQ8 < 61 * 256)
+            kept = 1;
+    }
+    expect(kept, "mono note finishes on scene 1", NULL);
+    free(out);
+    free(e);
+    free(song);
+}
+
 int main(void)
 {
     App *app;
@@ -378,6 +512,8 @@ int main(void)
     expect_sample_roundtrip();
     expect_wav_decode();
     expect_stereo_play();
+    expect_scene_overlap();
+    expect_same_pattern_instruments();
     if (mkdtemp(dir) == NULL) {
         fprintf(stderr, "FAIL temp dir\n");
         return 1;
@@ -386,6 +522,7 @@ int main(void)
         fprintf(stderr, "FAIL chdir\n");
         return 1;
     }
+    setenv("MIA_DIR", dir, 1);
     app = app_new();
     expect(app != NULL, "app", NULL);
     if (app == NULL)
@@ -408,20 +545,29 @@ int main(void)
     expect(has(&screen, "1 CH1"), "back from 3", &screen);
     expect(has(&screen, "LOCAL"), "local clock", &screen);
     expect(has(&screen, "STOP"), "stopped", &screen);
-    expect(has(&screen, "C2#"), "opening note", &screen);
-    expect(has(&screen, "square"), "opening sound", &screen);
+    expect(has(&screen, "  0 >---"), "opening note", &screen);
+    expect(has(&screen, "sine"), "opening sound", &screen);
     expect(has(&screen, "4/1"), "opening division", &screen);
     expect(has(&screen, "vol 0.90"), "opening volume", &screen);
 
-    k = ch_key(',');
+    k = ch_key(';');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "pat 16"), "comma previous pattern", &screen);
+    expect(has(&screen, "pat 16"), "semicolon previous pattern", &screen);
     expect(has(&screen, "scene 1"), "scene in the title", &screen);
-    k = ch_key('.');
+    k = ch_key('\'');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "pat 1   "), "period next pattern", &screen);
+    expect(has(&screen, "pat 1   "), "quote next pattern", &screen);
+
+    k = kind_key(KEYIN_UP, 0);
+    k.meta = 1;
+    app_key(app, &k);
+    k = kind_key(KEYIN_RIGHT, 0);
+    k.meta = 1;
+    app_key(app, &k);
+    app_key(app, &k);
+    app_key(app, &k);
 
     k = kind_key(KEYIN_DOWN, 0);
     k.meta = 1;
@@ -712,9 +858,17 @@ int main(void)
     k = ch_key('`');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "ctrl-O"), "help", &screen);
-    expect(has(&screen, "ctrl-9 scene"), "help scenes", &screen);
-    expect(has(&screen, "Enter edits"), "help shift", &screen);
+    expect(has(&screen, "ctrl-9"), "help scenes", &screen);
+    expect(has(&screen, "edit the cell"), "help edit", &screen);
+    expect(has(&screen, "1-8               that track"), "help table", &screen);
+    for (i = 0; i < 5; i++) {
+        k = kind_key(KEYIN_DOWN, 0);
+        k.meta = 1;
+        app_key(app, &k);
+    }
+    app_draw(app, &screen);
+    expect(has(&screen, "ctrl-o"), "help open", &screen);
+    expect(has(&screen, "new project"), "help new project", &screen);
 
     k = kind_key(KEYIN_ESCAPE, 0);
     app_key(app, &k);
@@ -919,6 +1073,51 @@ int main(void)
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "*"), "loop mark", &screen);
+
+    k = ctrl_key('n');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "are you sure?"), "ctrl-n asks", &screen);
+    expect(has(&screen, "press y to accept"), "ctrl-n says y", &screen);
+    k = ch_key('n');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(!has(&screen, "are you sure?"), "other key cancels", &screen);
+    expect(has(&screen, "17 steps"), "cancel keeps the pattern", &screen);
+    k = ctrl_key('n');
+    app_key(app, &k);
+    k = ch_key('y');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "New project"), "y starts a new project", &screen);
+    expect(has(&screen, "16 steps"), "new project is empty", &screen);
+    expect(has(&screen, "  0 >---"), "new project has no notes", &screen);
+    expect(!has(&screen, "are you sure?"), "prompt closes", &screen);
+
+    k = ch_key(' ');
+    k.shift = 1;
+    app_key(app, &k);
+    k = ch_key('.');
+    app_key(app, &k);
+    usleep(50000);
+    audio = (short *)calloc(44100 * 2, sizeof(short));
+    app_audio_fill(app, audio, 2000);
+    app_draw(app, &screen);
+    expect(has(&screen, "play 1 next 2"), "scene waits for the pattern", &screen);
+    expect(has(&screen, "at the end"), "scene queues to the end", &screen);
+    k = ch_key('>');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "play 1 next 3"), "next scene is queued", &screen);
+    expect(has(&screen, "next step"), "scene changes on the next step", &screen);
+    usleep(400000);
+    app_audio_fill(app, audio, 4000);
+    app_draw(app, &screen);
+    expect(!has(&screen, "play 1 next"), "old scene stopped", &screen);
+    expect(has(&screen, "scene 3"), "scene landed on the next step", &screen);
+    free(audio);
+    k = ch_key(' ');
+    app_key(app, &k);
 
     k = ctrl_key('q');
     app_key(app, &k);

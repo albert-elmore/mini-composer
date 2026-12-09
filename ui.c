@@ -164,6 +164,7 @@ struct App {
     char hintText[96];
     unsigned long long hintUntil;
     int quit;
+    int askNew;                 /* ctrl-n is waiting for y */
     int playKeys;
     int field;                  /* entering a value on the sequencer cell */
     int followPlay;             /* 1 scrolls with the playhead, 0 stays on the cursor */
@@ -641,7 +642,7 @@ static void set_gate_ms(App *a, int ms)
 
 static void commit_digits(App *a);
 static int side_page(const App *a);
-static void launch_scene_at(App *a, int s);
+static void launch_scene_at(App *a, int s, int when);
 static void goto_page(App *a, int page);
 static void store_scene_mix(App *a);
 static void load_scene_mix(App *a);
@@ -691,11 +692,34 @@ static int kit_machine(int row)
         || row == KIT_FADE || row == KIT_SHAPE;
 }
 
+static int app_scene(const App *a)
+{
+    int s;
+
+    if (a == 0)
+        return 0;
+    s = a->scene;
+    if (s < 0 || s >= MIA_SCENES)
+        return 0;
+    return s;
+}
+
+/* The instrument the open scene plays on this kit slot. */
+static MiaKit *scene_kit(const App *a, int slot)
+{
+    MiaSong *song;
+
+    song = (MiaSong *)&a->song;
+    if (slot < 0 || slot >= MIA_KITS)
+        slot = 0;
+    return &song->kit[app_scene(a)][slot];
+}
+
 static int kit_inst(const App *a)
 {
     if (a->kit < 0 || a->kit >= MIA_KITS)
         return MIA_SINE;
-    return (int)a->song.kit[a->kit].instrument;
+    return (int)scene_kit(a, a->kit)->instrument;
 }
 
 static int machine_len(int inst)
@@ -1022,7 +1046,7 @@ static void apply_knob_digits(App *a)
             v = 1;
         if (v > MIA_SCENES)
             v = MIA_SCENES;
-        launch_scene_at(a, v - 1);
+        launch_scene_at(a, v - 1, 0);
     } else if (a->knob == 5) {
         if (v < 2)
             v = 2;
@@ -1121,7 +1145,7 @@ static void apply_kit_digits(App *a)
 
     if (a->kit < 0 || a->kit >= MIA_KITS)
         a->kit = 0;
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     kit->used = 1;
     ch = kit_channel(a);
     v = a->digits;
@@ -2722,7 +2746,7 @@ static void cycle_instrument(App *a, int dir)
     if (i < 0 || i >= MIA_CHANNELS)
         i = 0;
     ch = &a->song.ch[i];
-    kit = &a->song.kit[i];
+    kit = scene_kit(a, i);
     v = kit->used ? (int)kit->instrument : (int)ch->instrument;
     v = step_inst(v, dir);
     kit->used = 1;
@@ -2785,7 +2809,7 @@ static void cycle_inst(App *a)
     i = on_kit(a) ? a->kit : a->ch;
     if (i < 0 || i >= MIA_KITS)
         return;
-    kit = &a->song.kit[i];
+    kit = scene_kit(a, i);
     kit->used = 1;
     kit->instrument = (unsigned char)step_inst((int)kit->instrument, 1);
     if (i < MIA_CHANNELS)
@@ -2850,7 +2874,7 @@ static void nudge_scene_knob(App *a, int delta)
         s = 0;
     if (s >= MIA_SCENES)
         s = MIA_SCENES - 1;
-    launch_scene_at(a, s);
+    launch_scene_at(a, s, 0);
 }
 
 static void nudge_kit_knob(App *a, int delta)
@@ -3603,6 +3627,7 @@ static int wav_dir_char(int ch)
 }
 
 static void picker_start(App *a, int mode);
+static void default_folder(char *dst, size_t dstLen);
 
 static void wav_key(App *a, const KeyIn *k)
 {
@@ -3895,8 +3920,8 @@ static void picker_start(App *a, int mode)
         snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->wavDir);
     else if ((mode == PICK_SAVE || mode == PICK_OPEN) && a->projDir[0] != 0)
         snprintf(a->pick.dir, sizeof a->pick.dir, "%s", a->projDir);
-    else if (getcwd(a->pick.dir, sizeof a->pick.dir) == NULL)
-        snprintf(a->pick.dir, sizeof a->pick.dir, ".");
+    else
+        default_folder(a->pick.dir, sizeof a->pick.dir);
     if (mode == PICK_SAVE) {
         if (a->projName[0] != 0)
             snprintf(a->pick.text, sizeof a->pick.text, "%s", a->projName);
@@ -3932,6 +3957,28 @@ static void enter_listed(App *a, const char *name)
         snprintf(a->sampleDir, sizeof a->sampleDir, "%s", a->pick.dir);
         snprintf(a->song.sampleDir, sizeof a->song.sampleDir, "%s", a->pick.dir);
     }
+}
+
+/* Export and save start here until a project remembers another folder. */
+static void default_folder(char *dst, size_t dstLen)
+{
+    const char *env;
+    struct stat st;
+    static const char downloads[] = "/Users/albert/Downloads";
+
+    if (dst == 0 || dstLen < 2)
+        return;
+    env = getenv("MIA_DIR");
+    if (env != 0 && env[0] != 0 && stat(env, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(dst, dstLen, "%s", env);
+        return;
+    }
+    if (stat(downloads, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(dst, dstLen, "%s", downloads);
+        return;
+    }
+    if (getcwd(dst, dstLen) == NULL)
+        snprintf(dst, dstLen, ".");
 }
 
 static void split_path(const char *path, char *dir, int dirLen, char *name, int nameLen)
@@ -3983,8 +4030,8 @@ static void paths_from_song(App *a)
 {
     if (a->song.exportDir[0] != 0)
         snprintf(a->wavDir, sizeof a->wavDir, "%s", a->song.exportDir);
-    else if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
-        snprintf(a->wavDir, sizeof a->wavDir, ".");
+    else
+        default_folder(a->wavDir, sizeof a->wavDir);
     if (a->song.exportName[0] != 0)
         snprintf(a->wavName, sizeof a->wavName, "%s", a->song.exportName);
     else
@@ -4120,18 +4167,7 @@ static void read_project(App *a, const char *path)
     }
     rc = mia_song_import(neu, buf, size, samples, err, (int)sizeof err);
     if (rc != 0) {
-        int ki;
-        int zi;
-
-        for (ki = 0; ki < MIA_CHANNELS; ki++) {
-            for (zi = 0; zi < MIA_ZONES; zi++)
-                free((void *)neu->ch[ki].zone[zi].sample);
-        }
-        for (ki = 0; ki < MIA_KITS; ki++) {
-            free((void *)neu->kit[ki].sample);
-            for (zi = 0; zi < MIA_ZONES; zi++)
-                free((void *)neu->kit[ki].zone[zi].sample);
-        }
+        release_samples(neu);
         free(neu);
         neu = NULL;
         if (err[0] == 0)
@@ -4291,38 +4327,45 @@ static MiaZone *map_zones(App *a)
         i = a->kit;
         if (i < 0 || i >= MIA_KITS)
             i = 0;
-        return a->song.kit[i].zone;
+        return scene_kit(a, i)->zone;
     }
     i = a->ch;
     if (i < 0 || i >= MIA_CHANNELS)
         i = 0;
-    if (i < MIA_KITS && a->song.kit[i].instrument == MIA_WAV && zones_any(a->song.kit[i].zone))
-        return a->song.kit[i].zone;
+    if (i < MIA_KITS && scene_kit(a, i)->instrument == MIA_WAV && zones_any(scene_kit(a, i)->zone))
+        return scene_kit(a, i)->zone;
     return a->song.ch[i].zone;
 }
 
-static void detach_pcm(App *a, short *pcm)
+/* Scenes share a buffer until one of them loads a different file.
+   Freeing is safe only after the last scene has let go of it. */
+static int pcm_held(const MiaSong *s, const short *pcm)
 {
+    int sc;
     int i;
+    int z;
 
-    if (pcm == 0)
-        return;
+    if (s == 0 || pcm == 0)
+        return 0;
     for (i = 0; i < MIA_CHANNELS; i++) {
-        if (a->song.ch[i].sample == pcm) {
-            a->song.ch[i].sample = 0;
-            a->song.ch[i].sampleFrames = 0;
-            a->song.ch[i].sampleCh = 0;
-            a->song.ch[i].fileName[0] = 0;
+        if (s->ch[i].sample == pcm)
+            return 1;
+        for (z = 0; z < MIA_ZONES; z++) {
+            if (s->ch[i].zone[z].sample == pcm)
+                return 1;
         }
     }
-    for (i = 0; i < MIA_KITS; i++) {
-        if (a->song.kit[i].sample == pcm) {
-            a->song.kit[i].sample = 0;
-            a->song.kit[i].sampleFrames = 0;
-            a->song.kit[i].sampleCh = 0;
-            a->song.kit[i].fileName[0] = 0;
+    for (sc = 0; sc < MIA_SCENES; sc++) {
+        for (i = 0; i < MIA_KITS; i++) {
+            if (s->kit[sc][i].sample == pcm)
+                return 1;
+            for (z = 0; z < MIA_ZONES; z++) {
+                if (s->kit[sc][i].zone[z].sample == pcm)
+                    return 1;
+            }
         }
     }
+    return 0;
 }
 
 static void clear_one_zone(App *a, MiaZone *z)
@@ -4330,7 +4373,6 @@ static void clear_one_zone(App *a, MiaZone *z)
     short *old;
 
     old = (short *)z->sample;
-    detach_pcm(a, old);
     z->sample = 0;
     z->sampleFrames = 0;
     z->sampleCh = 0;
@@ -4339,7 +4381,8 @@ static void clear_one_zone(App *a, MiaZone *z)
     z->root = 0;
     z->drum = 0;
     z->fileName[0] = 0;
-    free(old);
+    if (old != 0 && !pcm_held(&a->song, old))
+        free(old);
 }
 
 static void clear_zone_bank(App *a, MiaZone *z)
@@ -4468,9 +4511,9 @@ static void audition_zone(App *a)
         frames = a->song.ch[ch].sampleFrames;
         span = a->song.ch[ch].sampleCh;
         if ((pcm == 0 || frames == 0) && ch < MIA_KITS) {
-            pcm = a->song.kit[ch].sample;
-            frames = a->song.kit[ch].sampleFrames;
-            span = a->song.kit[ch].sampleCh;
+            pcm = scene_kit(a, ch)->sample;
+            frames = scene_kit(a, ch)->sampleFrames;
+            span = scene_kit(a, ch)->sampleCh;
         }
         if (pcm == 0 || frames == 0) {
             hint(a, "No sample");
@@ -4524,16 +4567,16 @@ static void load_wav_path(App *a, const char *path)
     a->zone = slot;
     if (on_kit(a)) {
         if (a->kit >= 0 && a->kit < MIA_KITS) {
-            a->song.kit[a->kit].instrument = MIA_WAV;
-            a->song.kit[a->kit].used = 1;
+            scene_kit(a, a->kit)->instrument = MIA_WAV;
+            scene_kit(a, a->kit)->used = 1;
         }
     } else {
         if (ch < 0 || ch >= MIA_CHANNELS)
             ch = 0;
         a->song.ch[ch].instrument = MIA_WAV;
         if (ch < MIA_KITS) {
-            a->song.kit[ch].instrument = MIA_WAV;
-            a->song.kit[ch].used = 1;
+            scene_kit(a, ch)->instrument = MIA_WAV;
+            scene_kit(a, ch)->used = 1;
         }
     }
     a->pick.on = 0;
@@ -4561,8 +4604,8 @@ static void clear_legacy(App *a, const short **sample, unsigned long *frames,
         *chans = 0;
     if (name != 0)
         name[0] = 0;
-    detach_pcm(a, old);
-    free(old);
+    if (old != 0 && !pcm_held(&a->song, old))
+        free(old);
 }
 
 static void clear_wav(App *a)
@@ -4579,9 +4622,9 @@ static void clear_wav(App *a)
     clear_zone_bank(a, map_zones(a));
     if (on_kit(a)) {
         i = a->kit;
-        if (i >= 0 && i < MIA_KITS && a->song.kit[i].sample != 0)
-            clear_legacy(a, &a->song.kit[i].sample, &a->song.kit[i].sampleFrames,
-                &a->song.kit[i].sampleCh, a->song.kit[i].fileName);
+        if (i >= 0 && i < MIA_KITS && scene_kit(a, i)->sample != 0)
+            clear_legacy(a, &scene_kit(a, i)->sample, &scene_kit(a, i)->sampleFrames,
+                &scene_kit(a, i)->sampleCh, scene_kit(a, i)->fileName);
     } else {
         i = a->ch;
         if (i < 0 || i >= MIA_CHANNELS)
@@ -4878,36 +4921,50 @@ static void picker_key(App *a, const KeyIn *k)
     }
 }
 
-static void queue_pattern(MiaChannel *ch, int pat, int running)
+static void queue_pattern(App *a, MiaChannel *ch, int pat, int running, int when, int editNow)
 {
+    int idx;
+
     if (pat < 0)
         pat = MIA_PATTERNS - 1;
     if (pat >= MIA_PATTERNS)
         pat = 0;
-    ch->editPat = (unsigned char)pat;
+    /* A running scene keeps the pattern on screen until the queue lands.
+       Pattern keys still show the one you asked for right away. */
+    if (!running || editNow)
+        ch->editPat = (unsigned char)pat;
     if (!running) {
+        idx = (int)(ch - a->song.ch);
+        if ((int)ch->playPat != pat && idx >= 0 && idx < MIA_CHANNELS)
+            mia_hold_tails(&a->engine, idx);
         ch->playPat = (unsigned char)pat;
         ch->nextPat = MIA_PAT_NONE;
+        ch->nextWhen = 0;
         ch->patOrigin = 0;
     } else if (pat == (int)ch->playPat) {
         ch->nextPat = MIA_PAT_NONE;
+        ch->nextWhen = 0;
     } else {
         ch->nextPat = (unsigned char)pat;
+        ch->nextWhen = when ? 1 : 0;
     }
 }
 
-static void step_pattern(App *a, int dir)
+static void step_pattern(App *a, int dir, int when)
 {
     MiaChannel *ch;
     char msg[64];
 
     ch = &a->song.ch[a->ch];
-    queue_pattern(ch, (int)ch->editPat + dir, a->clock.running ? 1 : 0);
+    queue_pattern(a, ch, (int)ch->editPat + dir, a->clock.running ? 1 : 0, when, 1);
     clamp_cursor(a);
     reveal(a);
-    if (ch->nextPat < MIA_PATTERNS && ch->nextPat != ch->playPat)
-        snprintf(msg, sizeof msg, "Pattern %d when this loop ends", (int)ch->editPat + 1);
-    else
+    if (ch->nextPat < MIA_PATTERNS && ch->nextPat != ch->playPat) {
+        if (when)
+            snprintf(msg, sizeof msg, "Pattern %d on the next step", (int)ch->editPat + 1);
+        else
+            snprintf(msg, sizeof msg, "Pattern %d at the end of the pattern", (int)ch->editPat + 1);
+    } else
         snprintf(msg, sizeof msg, "Pattern %d", (int)ch->editPat + 1);
     hint(a, msg);
 }
@@ -4918,6 +4975,8 @@ static void store_scene_mix(App *a)
     int c;
 
     s = a->scene;
+    if (a->engine.mixWait)
+        s = a->engine.mixScene;
     if (s < 0 || s >= MIA_SCENES)
         return;
     for (c = 0; c < MIA_CHANNELS; c++) {
@@ -4940,24 +4999,44 @@ static void load_scene_mix(App *a)
     }
 }
 
-static void launch_scene_at(App *a, int s)
+static void launch_scene_at(App *a, int s, int when)
 {
     int c;
+    int waiting;
     char msg[80];
 
     if (s < 0)
         s = 0;
     if (s >= MIA_SCENES)
         s = MIA_SCENES - 1;
-    store_scene_mix(a);
+    /* While a scene is queued, the channels still hold the playing scene's mix. */
+    if (!a->engine.mixWait)
+        store_scene_mix(a);
     a->scene = s;
     a->song.curScene = (unsigned char)s;
-    load_scene_mix(a);
-    for (c = 0; c < MIA_CHANNELS; c++)
-        queue_pattern(&a->song.ch[c], (int)a->song.scenePat[s][c], a->clock.running ? 1 : 0);
-    if (a->clock.running)
-        snprintf(msg, sizeof msg, "Scene %d queued. Each track waits for its loop.", s + 1);
-    else
+    for (c = 0; c < MIA_CHANNELS && c < MIA_KITS; c++)
+        a->song.ch[c].instrument = a->song.kit[s][c].instrument;
+    waiting = 0;
+    for (c = 0; c < MIA_CHANNELS; c++) {
+        queue_pattern(a, &a->song.ch[c], (int)a->song.scenePat[s][c],
+            a->clock.running ? 1 : 0, when, a->clock.running ? 0 : 1);
+        if (a->song.ch[c].nextPat < MIA_PATTERNS)
+            waiting = 1;
+    }
+    if (a->clock.running && waiting) {
+        a->engine.mixWait = 1;
+        a->engine.mixWhen = when ? 1 : 0;
+    } else {
+        load_scene_mix(a);
+        a->engine.mixWait = 0;
+        a->engine.mixScene = s;
+    }
+    if (a->clock.running && waiting) {
+        if (when)
+            snprintf(msg, sizeof msg, "Scene %d on the next step", s + 1);
+        else
+            snprintf(msg, sizeof msg, "Scene %d at the end of the pattern", s + 1);
+    } else
         snprintf(msg, sizeof msg, "Scene %d", s + 1);
     hint(a, msg);
 }
@@ -5362,7 +5441,7 @@ static void nudge_kit_field(App *a, int small, int dir)
 
     if (a->kit < 0 || a->kit >= MIA_KITS)
         a->kit = 0;
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     kit->used = 1;
     if (kit->voices < 1)
         kit->voices = MIA_POLY;
@@ -5442,7 +5521,7 @@ static void kit_nudge(App *a, int small, int dir)
 
     if (a->kit < 0 || a->kit >= MIA_KITS)
         return;
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     ch = kit_channel(a);
     kit->used = 1;
     row = a->kitRow;
@@ -6027,30 +6106,37 @@ static void keep_sample(void **seen, int *n, int cap, void *p)
 
 static void release_samples(MiaSong *s)
 {
-    void *seen[(MIA_CHANNELS + MIA_KITS) * (1 + MIA_ZONES)];
+    void **seen;
+    int cap;
     int n;
     int i;
     int z;
+    int sc;
 
+    cap = (MIA_CHANNELS + MIA_SCENES * MIA_KITS) * (1 + MIA_ZONES);
+    seen = (void **)malloc((size_t)cap * sizeof(void *));
+    if (seen == 0)
+        return;
     n = 0;
     for (i = 0; i < MIA_CHANNELS; i++) {
-        keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]), (void *)s->ch[i].sample);
+        keep_sample(seen, &n, cap, (void *)s->ch[i].sample);
         s->ch[i].sample = 0;
         for (z = 0; z < MIA_ZONES; z++) {
-            keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]),
-                (void *)s->ch[i].zone[z].sample);
+            keep_sample(seen, &n, cap, (void *)s->ch[i].zone[z].sample);
             s->ch[i].zone[z].sample = 0;
         }
     }
-    for (i = 0; i < MIA_KITS; i++) {
-        keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]), (void *)s->kit[i].sample);
-        s->kit[i].sample = 0;
-        for (z = 0; z < MIA_ZONES; z++) {
-            keep_sample(seen, &n, (int)(sizeof seen / sizeof seen[0]),
-                (void *)s->kit[i].zone[z].sample);
-            s->kit[i].zone[z].sample = 0;
+    for (sc = 0; sc < MIA_SCENES; sc++) {
+        for (i = 0; i < MIA_KITS; i++) {
+            keep_sample(seen, &n, cap, (void *)s->kit[sc][i].sample);
+            s->kit[sc][i].sample = 0;
+            for (z = 0; z < MIA_ZONES; z++) {
+                keep_sample(seen, &n, cap, (void *)s->kit[sc][i].zone[z].sample);
+                s->kit[sc][i].zone[z].sample = 0;
+            }
         }
     }
+    free(seen);
 }
 
 static short *dup_pcm(const short *src, unsigned long frames, int chans)
@@ -6070,63 +6156,120 @@ static short *dup_pcm(const short *src, unsigned long frames, int chans)
     return p;
 }
 
-static Snap *snap_take(const MiaSong *song)
+static void own_pcm(const short **slot, unsigned long *frames, unsigned char *chans)
+{
+    const short *src;
+    short *copy;
+
+    src = *slot;
+    copy = dup_pcm(src, *frames, (int)*chans);
+    *slot = copy;
+    if (src != 0 && copy == 0) {
+        *frames = 0;
+        *chans = 0;
+    }
+}
+
+/* Scenes that still share one buffer keep sharing it in the snapshot.
+   A scene that loaded its own file gets its own copy. */
+static void own_mapped(const short **from, short **to, int *n, int cap,
+    const short **slot, unsigned long *frames, unsigned char *chans)
+{
+    const short *src;
+    int i;
+    short *copy;
+
+    src = *slot;
+    if (src == 0 || frames == 0 || *frames == 0) {
+        *slot = 0;
+        return;
+    }
+    for (i = 0; i < *n; i++) {
+        if (from[i] == src) {
+            *slot = to[i];
+            return;
+        }
+    }
+    copy = dup_pcm(src, *frames, (int)*chans);
+    *slot = copy;
+    if (copy == 0) {
+        *frames = 0;
+        *chans = 0;
+        return;
+    }
+    if (*n < cap) {
+        from[*n] = src;
+        to[*n] = copy;
+        *n += 1;
+    }
+}
+
+/* The snapshot shares the song's sample pointers until this runs.
+   Call it off the audio lock. Copying a long sample there is a dropout. */
+static void snap_own_samples(Snap *s)
+{
+    const short **from;
+    short **to;
+    int cap;
+    int n;
+    int i;
+    int z;
+    int sc;
+
+    if (s == 0)
+        return;
+    cap = (MIA_CHANNELS + MIA_SCENES * MIA_KITS) * (1 + MIA_ZONES);
+    from = (const short **)malloc((size_t)cap * sizeof(const short *));
+    to = (short **)malloc((size_t)cap * sizeof(short *));
+    if (from == 0 || to == 0) {
+        free(from);
+        free(to);
+        return;
+    }
+    n = 0;
+    for (i = 0; i < MIA_CHANNELS; i++)
+        own_mapped(from, to, &n, cap, &s->song.ch[i].sample,
+            &s->song.ch[i].sampleFrames, &s->song.ch[i].sampleCh);
+    for (sc = 0; sc < MIA_SCENES; sc++) {
+        for (i = 0; i < MIA_KITS; i++)
+            own_mapped(from, to, &n, cap, &s->song.kit[sc][i].sample,
+                &s->song.kit[sc][i].sampleFrames, &s->song.kit[sc][i].sampleCh);
+    }
+    for (i = 0; i < MIA_CHANNELS; i++) {
+        for (z = 0; z < MIA_ZONES; z++)
+            own_mapped(from, to, &n, cap, &s->song.ch[i].zone[z].sample,
+                &s->song.ch[i].zone[z].sampleFrames, &s->song.ch[i].zone[z].sampleCh);
+    }
+    for (sc = 0; sc < MIA_SCENES; sc++) {
+        for (i = 0; i < MIA_KITS; i++) {
+            for (z = 0; z < MIA_ZONES; z++)
+                own_mapped(from, to, &n, cap, &s->song.kit[sc][i].zone[z].sample,
+                    &s->song.kit[sc][i].zone[z].sampleFrames,
+                    &s->song.kit[sc][i].zone[z].sampleCh);
+        }
+    }
+    free(from);
+    free(to);
+}
+
+static Snap *snap_shallow(const MiaSong *song)
 {
     Snap *s;
-    int i;
 
     s = (Snap *)malloc(sizeof *s);
     if (s == 0)
         return 0;
     s->song = *song;
-    for (i = 0; i < MIA_CHANNELS; i++) {
-        s->song.ch[i].sample = dup_pcm(song->ch[i].sample, song->ch[i].sampleFrames,
-            (int)song->ch[i].sampleCh);
-        if (song->ch[i].sample != 0 && s->song.ch[i].sample == 0) {
-            s->song.ch[i].sampleFrames = 0;
-            s->song.ch[i].sampleCh = 0;
-        }
-    }
-    for (i = 0; i < MIA_KITS; i++) {
-        s->song.kit[i].sample = dup_pcm(song->kit[i].sample, song->kit[i].sampleFrames,
-            (int)song->kit[i].sampleCh);
-        if (song->kit[i].sample != 0 && s->song.kit[i].sample == 0) {
-            s->song.kit[i].sampleFrames = 0;
-            s->song.kit[i].sampleCh = 0;
-        }
-    }
-    for (i = 0; i < MIA_CHANNELS; i++) {
-        int z;
+    return s;
+}
 
-        for (z = 0; z < MIA_ZONES; z++) {
-            const MiaZone *src;
-            MiaZone *dst;
+static Snap *snap_take(const MiaSong *song)
+{
+    Snap *s;
 
-            src = &song->ch[i].zone[z];
-            dst = &s->song.ch[i].zone[z];
-            dst->sample = dup_pcm(src->sample, src->sampleFrames, (int)src->sampleCh);
-            if (src->sample != 0 && dst->sample == 0) {
-                dst->sampleFrames = 0;
-                dst->sampleCh = 0;
-            }
-        }
-    }
-    for (i = 0; i < MIA_KITS; i++) {
-        int z;
-
-        for (z = 0; z < MIA_ZONES; z++) {
-            const MiaZone *src;
-            MiaZone *dst;
-
-            src = &song->kit[i].zone[z];
-            dst = &s->song.kit[i].zone[z];
-            dst->sample = dup_pcm(src->sample, src->sampleFrames, (int)src->sampleCh);
-            if (src->sample != 0 && dst->sample == 0) {
-                dst->sampleFrames = 0;
-                dst->sampleCh = 0;
-            }
-        }
-    }
+    s = snap_shallow(song);
+    if (s != 0)
+        snap_own_samples(s);
     return s;
 }
 
@@ -6433,11 +6576,11 @@ static void new_project(App *a)
     a->haveCell = 0;
     a->pick.on = 0;
     a->wtOn = 0;
-    a->projDir[0] = 0;
     a->projName[0] = 0;
     a->wavPct = -1;
-    if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
-        snprintf(a->wavDir, sizeof a->wavDir, ".");
+    a->askNew = 0;
+    default_folder(a->projDir, sizeof a->projDir);
+    default_folder(a->wavDir, sizeof a->wavDir);
     snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     hint(a, "New project");
 }
@@ -6518,7 +6661,7 @@ static MiaKit *wt_kit(App *a)
         i = a->ch;
     if (i < 0 || i >= MIA_KITS)
         i = 0;
-    return &a->song.kit[i];
+    return scene_kit(a, i);
 }
 
 static void wt_hear(App *a)
@@ -6834,6 +6977,20 @@ static void dispatch(App *a, const KeyIn *k)
 
     ch = (k->kind == KEYIN_CHAR) ? k->ch : -1;
     shift = k->shift;
+    if (a->askNew) {
+        a->askNew = 0;
+        if (k->kind == KEYIN_CHAR && k->ctrl && !k->meta && (ch == 'q' || ch == 'Q')) {
+            a->quit = 1;
+            return;
+        }
+        if (k->kind == KEYIN_CHAR && !k->ctrl && !k->meta && (ch == 'y' || ch == 'Y'))
+            new_project(a);
+        return;
+    }
+    if (k->kind == KEYIN_CHAR && k->ctrl && !k->meta && (ch == 'n' || ch == 'N')) {
+        a->askNew = 1;
+        return;
+    }
     if (a->wtOn && !(k->kind == KEYIN_CHAR && k->ctrl && ch == 'q')) {
         wt_key(a, k);
         return;
@@ -6930,10 +7087,6 @@ static void dispatch(App *a, const KeyIn *k)
     }
     if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'c' || ch == 'C')) {
         clear_pattern(a);
-        return;
-    }
-    if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'n' || ch == 'N')) {
-        new_project(a);
         return;
     }
     if (!a->pick.on && k->meta && !k->ctrl && !shift && (ch == 'i' || ch == 'I') && on_seq(a)) {
@@ -7206,19 +7359,35 @@ static void dispatch(App *a, const KeyIn *k)
             return;
         }
         if (ch == ',') {
-            step_pattern(a, -1);
+            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 0);
             return;
         }
         if (ch == '.') {
-            step_pattern(a, 1);
+            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 0);
             return;
         }
         if (ch == '<') {
-            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1);
+            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 1);
             return;
         }
         if (ch == '>') {
-            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1);
+            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 1);
+            return;
+        }
+        if (ch == ';') {
+            step_pattern(a, -1, 0);
+            return;
+        }
+        if (ch == '\'') {
+            step_pattern(a, 1, 0);
+            return;
+        }
+        if (ch == ':') {
+            step_pattern(a, -1, 1);
+            return;
+        }
+        if (ch == '"') {
+            step_pattern(a, 1, 1);
             return;
         }
         if (k->kind == KEYIN_UP && a->helpTop > 0) {
@@ -7453,7 +7622,7 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_RETURN && on_scene(a)) {
-        launch_scene_at(a, a->row);
+        launch_scene_at(a, a->row, 0);
         return;
     }
     if (k->kind == KEYIN_DOWN || k->kind == KEYIN_RETURN) {
@@ -7580,7 +7749,7 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (!shift && !k->ctrl && !k->meta && on_seq(a) && (ch == '0' || ch == '9')) {
-        step_pattern(a, ch == '9' ? 1 : -1);
+        step_pattern(a, ch == '9' ? 1 : -1, 0);
         return;
     }
     if (!shift && !k->ctrl && !k->meta && ch == 'w') {
@@ -7606,7 +7775,7 @@ static void dispatch(App *a, const KeyIn *k)
                     n = 1;
                 if (n > MIA_SCENES)
                     n = MIA_SCENES;
-                launch_scene_at(a, n - 1);
+                launch_scene_at(a, n - 1, 0);
                 a->digits = -1;
                 a->digitN = 0;
             }
@@ -7785,29 +7954,37 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (ch == ',') {
-        step_pattern(a, -1);
+        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 0);
         return;
     }
     if (ch == '.') {
-        step_pattern(a, 1);
+        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 0);
         return;
     }
     if (ch == '<') {
-        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1);
+        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 1);
         return;
     }
     if (ch == '>') {
-        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1);
+        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 1);
         return;
     }
-    if (ch == ';')
-        nudge_slide(a, -10);
-    else if (ch == '\'')
-        nudge_slide(a, 10);
-    else if (ch == ':')
-        nudge_slide(a, -1);
-    else if (ch == '"')
-        nudge_slide(a, 1);
+    if (ch == ';') {
+        step_pattern(a, -1, 0);
+        return;
+    }
+    if (ch == '\'') {
+        step_pattern(a, 1, 0);
+        return;
+    }
+    if (ch == ':') {
+        step_pattern(a, -1, 1);
+        return;
+    }
+    if (ch == '"') {
+        step_pattern(a, 1, 1);
+        return;
+    }
 }
 
 void app_key(App *app, const KeyIn *key)
@@ -7844,17 +8021,18 @@ void app_key(App *app, const KeyIn *key)
     was = (MiaSong *)malloc(sizeof *was);
     if (was != 0)
         *was = app->song;
-    snap = snap_take(&app->song);
     dispatch(app, key);
     same = was != 0 && memcmp(was, &app->song, sizeof *was) == 0;
+    snap = 0;
+    if (!same)
+        snap = snap_shallow(&app->song);
+    pthread_mutex_unlock(&app->mu);
     free(was);
-    if (same || snap == 0)
-        snap_free(snap);
-    else {
+    if (snap != 0) {
+        snap_own_samples(snap);
         hist_clear(app->redoHist, &app->redoN);
         hist_push(app->undoHist, &app->undoN, snap);
     }
-    pthread_mutex_unlock(&app->mu);
 }
 
 static int is_sharp(int pc)
@@ -8573,7 +8751,7 @@ static void draw_status(App *a, Screen *s, int x, int y, int height)
     {
         const char *name;
 
-        name = mia_inst_name(a->song.kit[a->ch].instrument);
+        name = mia_inst_name(scene_kit(a, a->ch)->instrument);
         snprintf(line, sizeof line, "sound %s", name);
         put_str(s, x, row, line, a->knob == 8 ? 6 : -1, a->knob == 8 ? (int)strlen(name) : 0);
     }
@@ -8756,6 +8934,10 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
     length = edit_of(a)->length;
     if (length < 1)
         length = 1;
+    if (a->row >= length)
+        a->row = length - 1;
+    if (a->row < 0)
+        a->row = 0;
     last = a->top + a->visible - 1;
     if (last >= length)
         last = length - 1;
@@ -8763,12 +8945,12 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
         last = a->top;
     char instLabel[48];
 
-    if (a->song.kit[a->ch].instrument == MIA_TABLE)
+    if (scene_kit(a, a->ch)->instrument == MIA_TABLE)
         snprintf(instLabel, sizeof instLabel, "table %s",
-            mia_wt_name(a->song.kit[a->ch].wtIndex));
+            mia_wt_name(scene_kit(a, a->ch)->wtIndex));
     else
         snprintf(instLabel, sizeof instLabel, "%s",
-            mia_inst_name(a->song.kit[a->ch].instrument));
+            mia_inst_name(scene_kit(a, a->ch)->instrument));
     extra[0] = 0;
     if (ch->nextPat < MIA_PATTERNS && ch->nextPat != ch->playPat)
         snprintf(extra, sizeof extra, "  play %d next %d", (int)ch->playPat + 1, (int)ch->nextPat + 1);
@@ -8787,7 +8969,7 @@ static void draw_seq(App *a, Screen *s, int y0, int height)
         hx = -1;
         hw = 0;
         if (a->knob == 8) {
-            name = mia_inst_name(a->song.kit[a->ch].instrument);
+            name = mia_inst_name(scene_kit(a, a->ch)->instrument);
             hx = 11;
             hw = (int)strlen(name);
         }
@@ -9138,200 +9320,107 @@ static void draw_jam(App *a, Screen *s, int y0, int height)
     }
 }
 
-static const char *help_line(int i);
+struct HelpRow {
+    const char *key;
+    const char *what;
+};
+
+static const struct HelpRow *help_at(int i);
 
 static int help_count(void)
 {
     int n;
 
     n = 0;
-    while (help_line(n) != NULL)
+    while (help_at(n) != NULL)
         n++;
     return n;
 }
 
-static const char *help_line(int i)
+static const struct HelpRow *help_at(int i)
 {
-    static const char *lines[] = {
-        "1 to 8          that track, from any page.",
-        "i up   k down   j left   l right.",
-        "Shift with i k j l jumps 10. The arrow keys do not move.",
-        "shift-r         cursor to the top. shift-b to the bottom.",
-        "return          on a pattern, edit the cell under the cursor.",
-        "                i and k change it by 1. j and l jump.",
-        "                That jump is an octave, 100 Hz, or 50 ms.",
-        "                Digits type a number. Return again locks it. Escape leaves it.",
-        "p               during that edit, piano mode. A note writes and moves down.",
-        "                r writes a rest, shown as dashes. z and x change octave.",
-        "                Outside an edit, p plays and does not write.",
-        "An empty note is ---. An unused 3-digit value is ---, and 4 digits are ----.",
-        "ctrl-a          highlight every row of this pattern.",
-        "v               highlight lines, like vim. Escape leaves the highlight.",
-        "l               while highlighting, set the loop to those rows.",
-        "                { starts, } ends, | is inside, * is a one-row loop.",
-        "ctrl-j k l i    walk the page map, including up from a pattern.",
-        "ctrl-arrows     the same walk. They also leave settings.",
-        "option-i        insert a blank line under the cursor, on a pattern.",
-        "                Kits are the top row. Tracks are the middle row.",
-        "                Scene sits under every track. Chain sits under scene.",
-        "ctrl-1 to 8     those tracks. ctrl-9 scene. ctrl-0 chain.",
-        "w LFOs   e envelopes   g the kit. n the chain.",
-        "` help. Escape leaves it. ~ settings. Escape leaves settings.",
-        "                1 to 8 and ctrl-arrows leave settings too.",
-        "f               follow the playhead, or stick to the cursor. Press it again to swap.",
-        "                Off the pattern, in the side column, the grid follows the playhead.",
-        "                Settings shows the same switch. Return there toggles it too.",
-        "                The cursor stays where you leave it. The playhead row is highlighted.",
-        "ctrl-e          wav export. Escape leaves that page. ctrl-e there writes the file.",
-        "ctrl-O open a project. ctrl-S saves. ctrl-Q quits.",
-        "                Return on the save name edits it. Return again leaves.",
-        "                ctrl-S again writes that file in the folder you are in.",
-        "o               load a sample. The browser reopens in the last folder.",
-        "                i and k move. j leaves. l enters. return loads. a plays.",
-        "",
-        "Enter edits a pattern cell. i j k l and digits change it. Return locks it.",
-        "During that edit, p is piano. Notes write and the cursor moves down.",
-        "r in that piano writes a rest. z and x change the octave.",
-        "_ and +        keyboard octave down and up. The white box shows it.",
-        "option-k        still lowers a value by 1. option-j l raise or jump it.",
-        "                On a pattern, option-i inserts a line instead.",
-        "                On SU and DU, option-j and option-l are 50 ms.",
-        "",
-        "p               piano, once return has opened the cell. Again turns it off.",
-        "                a s d f g h j white keys. w e t y u black keys.",
-        "                A note writes and the cursor moves to the next step.",
-        "",
-        "ctrl-c ctrl-v   copy and paste a line. A highlight copies those lines.",
-        "ctrl-shift-c    copy the value under the cursor.",
-        "ctrl-shift-v    paste that value.",
-        "option-i        insert a blank line under the cursor, on a pattern.",
-        "delete          clear the field under the cursor.",
-        "shift-delete    clear the whole line. The row stays.",
-        "option-c        clear this pattern to 8 empty steps.",
-        "option-n        new project. It does not ask to save.",
-        "c               copy the highlighted lines, or this line, into the block.",
-        "u undo. r redo. One hundred edits are kept.",
-        "",
-        "return          on a pattern, edit the cell. Enter again locks the value.",
-        "                On scenes, return launches the scene.",
-        "tab             next track. Shift-tab goes back. On the LFO page, next LFO.",
-        "[ ]             division. On LFO and envelope, changes the column.",
-        "- =             remove or add a row. _ and + are the keyboard octave.",
-        ", .             previous and next pattern. 0 and 9 do the same.",
-        "                While running, the new pattern waits for this loop to end.",
-        "< >             previous and next scene. Each track waits for its own loop.",
-        "                Mute and solo stay with that scene.",
-        "ctrl-option-i   up 10 steps. ctrl-option-k is down 10.",
-        "",
-        "s               solo this track. Other tracks take no new notes.",
-        "                A note that is already sounding keeps playing. Press s again to clear it.",
-        "                On a command cell, while editing, p s d b set the command.",
-        "                The right panel lists these while the cursor is on C1 C2 or C3.",
-        "                The filter column still changes with option-left and option-right.",
-        "h               hold. On SU there is no fade. On DU the key stays down.",
-        "m               mute new notes. The sounding note keeps playing.",
-        "z               notes or Hz, when piano mode is off.",
-        "x               clear the sample, when piano mode is off.",
-        "o               open the sample list, on a track or a kit.",
-        "",
-        "                The sound column still changes the instrument. table is the wavetable.",
-        "                On a kit, return on shape opens the cycle list.",
-        "                Choir and string cycles are at the top.",
-        "                The chorus is six taps. Delay, depth, and speed move them.",
-        "                Mix is dry to wet. Feedback recirculates. Width is mono to stereo.",
-        "                Master volume is the vol column. It runs from 0.00 to 1.00.",
-        "; '  : \"        slide by 10 ms, or by 1 ms.",
-        "space           pause, or continue from the marked step. The marker stays.",
-        "ctrl-space      play from the cursor. If it is running, jump there.",
-        "shift-space     play from the first step. If it is running, jump there.",
-        "",
-        "l from the last column enters the side panel. j comes back.",
-        "i and k move through octave, sound, volume, tempo, slide, and scene.",
-        "They stop at the ends. option-i and option-k change the value.",
-        "The right panel shows the octave, BPM, jam, meter, nudge, and transport.",
-        "It is there on a track, a scene, a chain, and a kit. The terminal needs 120 columns.",
-        "While Jam Sync says SYNC, it owns tempo, meter, and start.",
-        "A BPM command does not move the tempo while that clock is in charge.",
-        "",
-        "C1 C2 C3 are the command columns.",
-        "One step can hold probability, swing, slide, and BPM together.",
-        "The letter lands on the command under the cursor, else the first empty one, else C1.",
-        "Probability 100 always plays. 0 never plays. Swing: option-l is later.",
-        "Slide glides note, volume, pan, and P4 into the next step.",
-        "BPM is 20 to 255. Track 1 wins if several fire together.",
-        "A BPM command still counts if the note is muted or skipped.",
-        "",
-        "Each track has 16 patterns. The title at the top is the one you are editing.",
-        "While it runs, the next pattern starts at row 0 when this loop ends.",
-        "A loop set with v then l repeats those rows and does not advance the queue.",
-        "While it is stopped, the pattern changes now.",
-        "The playhead stays on that step when you pause. Space continues there.",
-        "",
-        "ctrl-9 scene. 16 rows, one pattern number per track.",
-        "j and l move. Shift with them jumps 10. return edits the number.",
-        "Return queues that scene. Each track still waits for its own loop.",
-        "A fresh song puts pattern N on every track of scene N.",
-        "",
-        "g is the kit. It holds a sound, tune, voices, ADSR, and a sample.",
-        "An instrument holds 16 samples. The map is on the instrument page.",
-        "A note in the file name, such as C1 or D#3, assigns that one key.",
-        "A file with no note covers every key and plays up and down the keyboard.",
-        "[ ] pick a slot. ; and ' move the low note. : and \" move the high note.",
-        "One key is a drum, at the file's own speed. A wider span is pitched from its root.",
-        "A plays the sample under the cursor. x on that page clears that one slot.",
-        "A wav has a root key. That note plays the file at its recorded speed.",
-        "Loop start and loop end are percents of the file. The loop is off until the end is later.",
-        "Crossfade blends the loop join, in milliseconds. 0 is a hard jump.",
-        "l opens the chorus and delay beside the list. j comes back.",
-        "Chorus can sit on any sound. Turn it on, then set delay, depth, speed, mix, feedback, and width.",
-        "The delay repeats once. Feedback adds more echoes. Time is 2 to 1000 ms.",
-        "Delay mix in the middle is the sound and the echo together. Full mix is the echo only.",
-        "A signal on the left comes back on the right. Feedback ping-pongs from that spot.",
-        "n is the chain. Each line plays a pattern for some loops, then the next line.",
-        "Times 0 ends the list and it returns to line 1.",
-        "",
-        "NT N2 N3 are the note and two chord notes.",
-        "Attack, decay, sustain, and release are on the kit. All times 0 keeps the step envelope.",
-        "Escape leaves a highlight. Shift-delete clears those lines.",
-        "",
-        "Option-i j k l still edit the field under the cursor.",
-        "1 to 8 still leaves for that track.",
-        "Tune is semitones, -48 to 48.",
-        "Channel pan is -255 to 255. 0 is the center. L is full left and R is full right.",
-        "The wav or table box sits beside the list. Chorus is stacked on delay to its right.",
-        "That box follows the current sound. A wav box names the loaded sample.",
-        "Filter is off, low pass, or high pass. Cutoff 0 is closed and 22050 is open.",
-        "Mute group 0 is off. Groups 1 to 8 share a polyphony, default 1, at most 8.",
-        "A new note in the group cuts the oldest other voices until the count fits.",
-        "Side chain: off, master, or slave, plus a group and a duck.",
-        "While a master note is held, slaves in that group duck by their own depth.",
-        "255 is silence. 0 does not duck.",
-        "",
-        "w has the kit LFOs. Depth 0 is off.",
-        "e has the kit envelopes. Each one is attack, decay, sustain, and release.",
-        "Depth 0 is off. It scales volume, pitch, pan, cutoff, or one LFO.",
-        "The LFO number shows only when the destination is that LFO's depth or speed.",
-        "Rate is milliseconds, or bars. Also 1/8, 1/16, 1/32, and 1/64.",
-        "i and k move. Shift with i and k jumps 10.",
-        "On LFO and envelope, the track number also needs shift or option. Plain 1-8 leaves.",
-        "",
-        "noise           P4 0 is 2 s. 255 is 1 ms. G9 holds one sample.",
-        "pan             0 is the left ear, 128 is both, 255 is the right ear.",
-        "ctrl-e opens wav export. Escape leaves it. Return edits scene, loops, tail, and the file.",
-        "A cursor blinks on the character. j and l move it on a number. Return again leaves,",
-        "and i and k move between the rows. The file name takes letters only while it is open.",
-        "Return on the folder opens a browser, the same way saving a project does.",
-        "Return on this folder uses it. ctrl-e writes 16-bit stereo at 44100 Hz.",
-        "The export folder and file stay with the project. Save remembers the project file.",
-        "The export folder opens with return. The file name still takes letters and digits.",
-        "A pattern can be 256 steps. The window follows the cursor.",
-        "Up and down scroll this list.",
-        NULL
+    static const struct HelpRow rows[] = {
+        {"i j k l", "move"},
+        {"arrows", "move"},
+        {"shift-i j k l", "jump 10"},
+        {"shift-arrows", "jump 10"},
+        {"shift-r", "top"},
+        {"shift-b", "bottom"},
+        {"1-8", "that track"},
+        {"tab", "next track"},
+        {"shift-tab", "previous track"},
+        {"ctrl-i j k l", "change page"},
+        {"ctrl-arrows", "change page"},
+        {"ctrl-1-8", "that track"},
+        {"ctrl-9", "scene"},
+        {"ctrl-0", "chain"},
+        {"w", "lfos"},
+        {"e", "envelopes"},
+        {"g", "kit"},
+        {"n", "chain"},
+        {"`", "help"},
+        {"~", "settings"},
+        {"escape", "close"},
+        {"up down", "scroll this list"},
+        {"space", "play or pause"},
+        {"ctrl-space", "play from the cursor"},
+        {"shift-space", "play from the top"},
+        {"f", "follow the playhead"},
+        {"return", "edit the cell"},
+        {"return", "launch the scene"},
+        {"digits", "type a number"},
+        {"option-up", "up 1"},
+        {"option-down", "down 1"},
+        {"option-left", "big step down"},
+        {"option-right", "big step up"},
+        {"option-i", "insert a row"},
+        {"ctrl-option-up", "up 10 rows"},
+        {"ctrl-option-down", "down 10 rows"},
+        {"p", "piano"},
+        {"r", "rest, in piano"},
+        {"r", "redo"},
+        {"z x", "octave, in piano"},
+        {"_ +", "octave"},
+        {"a s d f g h j", "white keys"},
+        {"w e t y u", "black keys"},
+        {"p s d b", "prob, swing, slide, bpm"},
+        {"v", "select rows"},
+        {"ctrl-a", "select all rows"},
+        {"l", "loop the selection"},
+        {"c, ctrl-c", "copy"},
+        {"ctrl-v", "paste"},
+        {"ctrl-shift-c", "copy the value"},
+        {"ctrl-shift-v", "paste the value"},
+        {"delete", "clear the cell"},
+        {"shift-delete", "clear the line"},
+        {"option-c", "clear the pattern"},
+        {"u", "undo"},
+        {"-", "remove a row"},
+        {"=", "add a row"},
+        {", .", "scene at the end"},
+        {"< >", "scene next step"},
+        {"0 9", "pattern at the end"},
+        {"[ ]", "division or sample slot"},
+        {"s", "solo"},
+        {"m", "mute"},
+        {"h", "hold"},
+        {"z", "notes or hz"},
+        {"x", "clear the sample"},
+        {"o", "load a sample"},
+        {"a", "play the sample"},
+        {"; '", "pattern at the end"},
+        {": \"", "pattern next step"},
+        {"ctrl-n", "new project"},
+        {"ctrl-o", "open"},
+        {"ctrl-s", "save"},
+        {"ctrl-q", "quit"},
+        {"ctrl-e", "export wav"},
+        {NULL, NULL}
     };
 
     if (i < 0)
         return NULL;
-    return lines[i];
+    return rows[i].key == NULL ? NULL : &rows[i];
 }
 
 static void draw_set(App *a, Screen *s, int y0, int height)
@@ -9349,21 +9438,68 @@ static void draw_set(App *a, Screen *s, int y0, int height)
 
 static void draw_help(App *a, Screen *s, int y0, int height)
 {
+    char line[96];
     int i;
     int y;
     int n;
+    const struct HelpRow *row;
 
+    snprintf(line, sizeof line, "%-16s  %s", "key", "what");
+    put_str(s, 1, y0, line, 0, (int)strlen(line));
     n = help_count();
     if (a->helpTop > n - 1)
         a->helpTop = n - 1;
     if (a->helpTop < 0)
         a->helpTop = 0;
-    y = y0;
+    y = y0 + 1;
     for (i = a->helpTop; i < n && (y - y0) < height; i++) {
-        if (help_line(i)[0] != 0)
-            put_str(s, 1, y, help_line(i), -1, 0);
+        row = help_at(i);
+        snprintf(line, sizeof line, "%-16s  %s", row->key, row->what);
+        put_str(s, 1, y, line, -1, 0);
         y++;
     }
+}
+
+static void draw_ask(const App *a, Screen *s)
+{
+    char line[48];
+    const char *msg[2];
+    int w;
+    int x;
+    int y;
+    int i;
+    int n;
+
+    if (!a->askNew)
+        return;
+    msg[0] = "are you sure?";
+    msg[1] = "press y to accept";
+    w = 24;
+    if (s->cols < w || s->rows < 4)
+        return;
+    x = (s->cols - w) / 2;
+    y = (s->rows - 4) / 2;
+    memset(line, '-', (size_t)w);
+    line[0] = '+';
+    line[w - 1] = '+';
+    line[w] = 0;
+    put_str(s, x, y, line, 0, w);
+    for (i = 0; i < 2; i++) {
+        memset(line, ' ', (size_t)w);
+        line[0] = '|';
+        line[w - 1] = '|';
+        line[w] = 0;
+        n = (int)strlen(msg[i]);
+        if (n > w - 4)
+            n = w - 4;
+        memcpy(line + 2, msg[i], (size_t)n);
+        put_str(s, x, y + 1 + i, line, 0, w);
+    }
+    memset(line, '-', (size_t)w);
+    line[0] = '+';
+    line[w - 1] = '+';
+    line[w] = 0;
+    put_str(s, x, y + 3, line, 0, w);
 }
 
 static void draw_pick(App *a, Screen *s, int y0, int height)
@@ -9466,7 +9602,7 @@ static void fx_text(char *dst, int n, const App *a, int row)
 {
     const MiaKit *kit;
 
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     if (a->digits >= 0 && a->kitRow == row) {
         snprintf(dst, (size_t)n, "%d", a->digits);
         return;
@@ -9610,7 +9746,7 @@ static void draw_machine(App *a, Screen *s, int x, int y0, int height)
 
     if (height < 3 || a->kit < 0 || a->kit >= MIA_KITS)
         return;
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     inst = (int)kit->instrument;
     n = machine_len(inst);
     if (n < 1)
@@ -9682,14 +9818,14 @@ static void draw_kit(App *a, Screen *s, int y0, int height)
 
     if (a->kit < 0 || a->kit >= MIA_KITS)
         a->kit = 0;
-    kit = &a->song.kit[a->kit];
+    kit = scene_kit(a, a->kit);
     ch = kit_channel(a);
     g = (int)ch->muteGroup;
     poly = (g >= 1 && g <= 8) ? (int)a->song.groupPoly[g - 1] : 0;
     if (a->kitRow < 0 && a->digits >= 0)
-        snprintf(line, sizeof line, "kit %d", a->digits);
+        snprintf(line, sizeof line, "scene %d  kit %d", app_scene(a) + 1, a->digits);
     else
-        snprintf(line, sizeof line, "kit %d", a->kit + 1);
+        snprintf(line, sizeof line, "scene %d  kit %d", app_scene(a) + 1, a->kit + 1);
     if (a->kitRow < 0) {
         int kn;
 
@@ -10083,6 +10219,7 @@ void app_draw(App *app, Screen *screen)
     if (on_help(app)) {
         put_str(screen, 1, 0, "Press escape to leave.", -1, 0);
         draw_help(app, screen, 1, screen->rows - 1);
+        draw_ask(app, screen);
         return;
     }
     mia_bar_beat(app->mb, app->meter, &bar, &beat);
@@ -10167,7 +10304,7 @@ void app_draw(App *app, Screen *screen)
             snprintf(line, sizeof line, "chain line %d  times 0 ends the list and it returns to line 1",
                 app->row + 1);
         else if (on_scene(app))
-            snprintf(line, sizeof line, "scene %d  return launches it after each track finishes its loop",
+            snprintf(line, sizeof line, "scene %d  return queues it for the end of the longest pattern",
                 app->row + 1);
         else if (on_wav(app))
             snprintf(line, sizeof line,
@@ -10211,6 +10348,7 @@ void app_draw(App *app, Screen *screen)
     }
     if (screen->cols < 120 && screen->cols >= 64 && yDesc > 1)
         draw_status(app, screen, screen->cols - 22, yDesc, screen->rows - yDesc);
+    draw_ask(app, screen);
 }
 
 void app_audio_fill(App *app, short *interleaved, int frames)
@@ -10226,11 +10364,21 @@ void app_audio_fill(App *app, short *interleaved, int frames)
 
     if (app == NULL || interleaved == NULL || frames < 1)
         return;
-    /* A blocked callback makes macOS drop the queue. Silence for one
-       buffer is better than sound that never comes back. */
-    if (pthread_mutex_trylock(&app->mu) != 0) {
-        memset(interleaved, 0, (size_t)frames * 4u);
-        return;
+    /* A callback that blocks for a long time makes macOS drop the queue.
+       Wait a few milliseconds so a key does not punch a hole, then give
+       up with silence if the lock is still held. */
+    {
+        int tries;
+
+        tries = 0;
+        while (pthread_mutex_trylock(&app->mu) != 0) {
+            if (tries >= 40) {
+                memset(interleaved, 0, (size_t)frames * 4u);
+                return;
+            }
+            usleep(200);
+            tries++;
+        }
     }
     now = app_now();
     anchorMb = app->clock.anchor_mb;
@@ -10298,8 +10446,8 @@ App *app_new(void)
     a->wavLoops = 1;
     a->wavTail = 6;
     a->wavPct = -1;
-    if (getcwd(a->wavDir, sizeof a->wavDir) == NULL)
-        snprintf(a->wavDir, sizeof a->wavDir, ".");
+    default_folder(a->wavDir, sizeof a->wavDir);
+    default_folder(a->projDir, sizeof a->projDir);
     snprintf(a->wavName, sizeof a->wavName, "wav-export.wav");
     a->visible = 16;
     a->meter = 4;

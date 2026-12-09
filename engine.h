@@ -49,8 +49,12 @@
  * Patterns and scenes
  *   Each track has 16 patterns. Playback keeps the pattern that is
  *   already running until that loop wraps, then takes the queued one
- *   and starts it at row 0. A scene is a pattern number for every
- *   track. Launching one queues those patterns the same way.
+ *   and starts it at row 0. Notes already sounding finish and overlap
+ *   that next pattern. A scene is a pattern number for every track,
+ *   plus that scene's own instrument on every track. Launching one
+ *   queues those patterns, and its mute and solo, the same way. They
+ *   change together when the queue lands. A note that is still
+ *   sustaining keeps the instrument it started with until it ends.
  *
  * Mute group
  *   Tracks that share a group number share a polyphony limit. The
@@ -246,6 +250,7 @@ typedef struct MiaChannel {
     unsigned char editPat;      /* pattern on screen */
     unsigned char playPat;      /* pattern the engine is reading */
     unsigned char nextPat;      /* queued pattern, or MIA_PAT_NONE */
+    unsigned char nextWhen;     /* 0 when the longest pattern ends, 1 on the next step */
     unsigned char voices;       /* 1..MIA_POLY notes sounding at once */
     unsigned short adsrA;       /* amplitude attack, ms. 0 keeps the step attack */
     unsigned short adsrD;       /* decay to the sustain level, ms */
@@ -321,7 +326,7 @@ typedef struct MiaSong {
     unsigned char curScene;     /* scene last launched, 0..15 */
     unsigned char sceneMute[MIA_SCENES][MIA_CHANNELS]; /* mute for each scene */
     unsigned char sceneSolo[MIA_SCENES][MIA_CHANNELS]; /* solo for each scene */
-    MiaKit kit[MIA_KITS];
+    MiaKit kit[MIA_SCENES][MIA_KITS]; /* instrument for each scene. A sounding note keeps its scene */
     char exportDir[MIA_KEEP_DIR];   /* last wav folder */
     char exportName[MIA_KEEP_FILE]; /* last wav file */
     char projectDir[MIA_KEEP_DIR];  /* last project folder */
@@ -336,6 +341,7 @@ typedef struct MiaVoice {
     int haveStep;
     unsigned long stepIndex;
     int soundRow;               /* row whose volume, pan, and P4 are live */
+    int tail;                   /* 1 finishes the previous pattern and ignores the new grid */
     int inst;
     unsigned int phase;         /* sine / square, wraps at 32 bits */
     unsigned long long pos;     /* wav / noise, 16 fractional bits */
@@ -381,6 +387,7 @@ typedef struct MiaVoice {
     unsigned char zoneSlot;
     unsigned char wavDrum;      /* 1 plays the file at recorded speed */
     unsigned char wavRoot;      /* chromatic root, or 0 to use the kit root */
+    unsigned char scene;        /* scene whose kit this note keeps until it ends */
 } MiaVoice;
 
 /* Millibeats are Q16. err is the Bresenham remainder, 0..264599. */
@@ -416,29 +423,33 @@ typedef struct MiaEngine {
     int scCur[MIA_CHANNELS];    /* smoothed side-chain gain, 0..256. 256 is unity */
     unsigned long bornSeq;      /* counts note-ons for mute groups */
     unsigned long triggers[MIA_CHANNELS];
-    unsigned int lfoPhase[MIA_PLAY_LFOS]; /* free-running ms oscillators */
-    int lfoAmt[MIA_PLAY_LFOS];            /* depth heard by an LFO this one modulates */
-    int lfoRate[MIA_PLAY_LFOS];           /* rate offset applied on the next sample */
-    int lfoShape[MIA_PLAY_LFOS];          /* shape step applied on the next sample */
+    unsigned int lfoPhase[MIA_SCENES][MIA_PLAY_LFOS]; /* free-running ms oscillators */
+    int lfoAmt[MIA_SCENES][MIA_PLAY_LFOS];            /* depth heard by an LFO this one modulates */
+    int lfoRate[MIA_SCENES][MIA_PLAY_LFOS];           /* rate offset applied on the next sample */
+    int lfoShape[MIA_SCENES][MIA_PLAY_LFOS];          /* shape step applied on the next sample */
     unsigned long roll;              /* probability rolls */
     unsigned long lastMb;           /* last millibeat the sequencer checked */
     int haveMb;
-    int envStage[MIA_PLAY_ENVS];          /* 0 idle, 1 attack, 2 decay, 3 sustain, 4 release */
-    long envLeft[MIA_PLAY_ENVS];
-    long envTotal[MIA_PLAY_ENVS];
-    int envFrom[MIA_PLAY_ENVS];           /* level where the release started */
-    int envLevel[MIA_PLAY_ENVS];          /* 0..255 */
+    int envStage[MIA_SCENES][MIA_PLAY_ENVS]; /* 0 idle, 1 attack, 2 decay, 3 sustain, 4 release */
+    long envLeft[MIA_SCENES][MIA_PLAY_ENVS];
+    long envTotal[MIA_SCENES][MIA_PLAY_ENVS];
+    int envFrom[MIA_SCENES][MIA_PLAY_ENVS];  /* level where the release started */
+    int envLevel[MIA_SCENES][MIA_PLAY_ENVS]; /* 0..255 */
     const short *hear;          /* sample audition, or null */
     unsigned long hearFrames;
     unsigned char hearChans;    /* 1 or 2, matching hear */
     int hearCh;
-    short choL[MIA_CHANNELS][MIA_CHO_LEN];
-    short choR[MIA_CHANNELS][MIA_CHO_LEN];
-    unsigned int choPos[MIA_CHANNELS];
-    unsigned int choPhase[MIA_CHANNELS][6];
-    short dlyL[MIA_CHANNELS][MIA_DLY_LEN];
-    short dlyR[MIA_CHANNELS][MIA_DLY_LEN];
-    unsigned int dlyPos[MIA_CHANNELS];
+    short choL[MIA_SCENES][MIA_CHANNELS][MIA_CHO_LEN];
+    short choR[MIA_SCENES][MIA_CHANNELS][MIA_CHO_LEN];
+    unsigned int choPos[MIA_SCENES][MIA_CHANNELS];
+    unsigned int choPhase[MIA_SCENES][MIA_CHANNELS][6];
+    short dlyL[MIA_SCENES][MIA_CHANNELS][MIA_DLY_LEN];
+    short dlyR[MIA_SCENES][MIA_CHANNELS][MIA_DLY_LEN];
+    unsigned int dlyPos[MIA_SCENES][MIA_CHANNELS];
+    int freshQueue;             /* a shared pattern switch just landed this step */
+    int mixWait;                /* mute and solo still belong to mixScene */
+    int mixWhen;                /* 0 at the pattern end, 1 on the next step */
+    int mixScene;
 } MiaEngine;
 
 int mia_hz_from_note(int note);
@@ -461,6 +472,8 @@ const short *mia_wt_samples(int index);
 void mia_song_init(MiaSong *song);
 void mia_engine_init(MiaEngine *e, MiaSong *song, const short *noise);
 void mia_engine_stop(MiaEngine *e);
+/* Notes already sounding keep their oscillator and finish. The new pattern does not rewrite them. */
+void mia_hold_tails(MiaEngine *e, int channel);
 void mia_make_noise(short *dst, int frames);
 
 void mia_clock_from_anchor(MiaClockPos *pos,
@@ -508,7 +521,7 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 23. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 24. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
@@ -527,6 +540,9 @@ int mia_db10_from_mean_square(unsigned long long meanSquare);
    on each track and each kit.
    Version 23 stores mute and solo for every scene. Older files
    keep the saved mute on every scene. Solo starts off.
+   Version 24 stores each scene's instruments. Older files copy
+   the saved instruments onto every scene. A later edit belongs
+   to the scene that was open.
    Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.
