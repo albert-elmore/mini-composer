@@ -45,4 +45,4 @@ Ctrl-S saves the song in the current directory. Ctrl-O opens one. Files use a bi
 
 ## Clock
 
-The song has its own tempo. The jam page can follow Jam Sync instead, which then owns tempo, meter, and start. A BPM command on a step does not move the tempo while that clock is in charge.
+Each scene has its own tempo. Changing scene applies that tempo when the scene starts. The jam page can follow Jam Sync instead, which then owns tempo, meter, and start. A BPM command on a step moves the clock until the next scene, and does not move the tempo while Jam Sync is in charge.

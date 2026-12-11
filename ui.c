@@ -167,7 +167,7 @@ struct App {
     int askNew;                 /* ctrl-n is waiting for y */
     int playKeys;
     int field;                  /* entering a value on the sequencer cell */
-    int followPlay;             /* 1 scrolls with the playhead, 0 stays on the cursor */
+    int followPlay;             /* 1 scrolls the pattern with the playhead. 0 leaves the pattern where the cursor is */
     int zone;                   /* sample slot on the instrument map, 0..15 */
     int backPage;               /* page under settings */
     int helpBack;               /* page under help */
@@ -529,8 +529,8 @@ static void clamp_cursor(App *a)
             a->row = MIA_SCENES - 1;
         if (a->col < 0)
             a->col = 0;
-        if (a->col >= MIA_CHANNELS)
-            a->col = MIA_CHANNELS - 1;
+        if (a->col > MIA_CHANNELS)
+            a->col = MIA_CHANNELS;
         return;
     }
     if (on_wav(a)) {
@@ -1017,6 +1017,63 @@ static void unit_text(char *dst, int dstLen, int hundredths)
     snprintf(dst, (size_t)dstLen, "%d.%02d", hundredths / 100, hundredths % 100);
 }
 
+static int heard_scene(const App *a)
+{
+    int s;
+
+    s = a->scene;
+    if (a->engine.mixWait)
+        s = a->engine.mixScene;
+    if (s < 0 || s >= MIA_SCENES)
+        s = 0;
+    return s;
+}
+
+static unsigned int clamp_bpm(unsigned int t)
+{
+    if (t < JAM_TEMPO_MIN)
+        t = JAM_TEMPO_MIN;
+    if (t > JAM_TEMPO_MAX)
+        t = JAM_TEMPO_MAX;
+    return t;
+}
+
+/* Store a BPM on one scene. The clock follows when that scene is the one playing. */
+static void set_scene_bpm(App *a, int scene, unsigned int t)
+{
+    t = clamp_bpm(t);
+    if (scene < 0 || scene >= MIA_SCENES)
+        scene = 0;
+    a->song.sceneTempo[scene] = (unsigned short)t;
+    if (a->jamOn && a->extClock)
+        return;
+    if (scene != heard_scene(a))
+        return;
+    jam_set_tempo(&a->clock, t, app_now());
+    a->song.tempo = (unsigned short)a->clock.tempo_x100;
+}
+
+static void remember_bpm(App *a, unsigned int t)
+{
+    set_scene_bpm(a, heard_scene(a), t);
+}
+
+static void apply_scene_bpm(App *a)
+{
+    int s;
+    unsigned int t;
+
+    if (a->jamOn && a->extClock)
+        return;
+    s = a->scene;
+    if (s < 0 || s >= MIA_SCENES)
+        s = 0;
+    t = clamp_bpm(a->song.sceneTempo[s]);
+    a->song.sceneTempo[s] = (unsigned short)t;
+    jam_set_tempo(&a->clock, t, app_now());
+    a->song.tempo = (unsigned short)a->clock.tempo_x100;
+}
+
 static void apply_knob_digits(App *a)
 {
     int v;
@@ -1034,8 +1091,7 @@ static void apply_knob_digits(App *a)
                 v = 20;
             if (v > 400)
                 v = 400;
-            jam_set_tempo(&a->clock, (unsigned int)v * 100U, app_now());
-            a->song.tempo = (unsigned short)a->clock.tempo_x100;
+            remember_bpm(a, (unsigned int)v * 100U);
         }
     } else if (a->knob == 2) {
         if (v > 2000)
@@ -1491,6 +1547,17 @@ static void commit_digits(App *a)
         int v;
 
         v = a->digits;
+        if (a->col >= MIA_CHANNELS) {
+            if (v < 20)
+                v = 20;
+            if (v > 400)
+                v = 400;
+            if (a->row >= 0 && a->row < MIA_SCENES)
+                set_scene_bpm(a, a->row, (unsigned int)v * 100U);
+            a->digits = -1;
+            a->digitN = 0;
+            return;
+        }
         if (v < 1)
             v = 1;
         if (v > MIA_PATTERNS)
@@ -1833,7 +1900,7 @@ static void type_digit(App *a, int d)
     n = a->digits * 10 + d;
     cap = MIA_LFO_MAX_MS;
     if (on_scene(a))
-        cap = MIA_PATTERNS;
+        cap = (a->col >= MIA_CHANNELS) ? 400 : MIA_PATTERNS;
     else if (on_ins(a) && a->col == 1)
         cap = 48;
     else if (on_ins(a) && (a->col == 5 || a->col == 6 || a->col == 8))
@@ -1944,7 +2011,9 @@ static void type_digit(App *a, int d)
     a->digitN++;
     if (a->field)
         return;
-    if (on_scene(a) && a->digitN >= 2) {
+    if (on_scene(a) && a->col >= MIA_CHANNELS && a->digitN >= 3) {
+        commit_digits(a);
+    } else if (on_scene(a) && a->col < MIA_CHANNELS && a->digitN >= 2) {
         commit_digits(a);
     } else if (on_ins(a) && (a->col == 5 || a->col == 6 || a->col == 8)) {
         commit_digits(a);
@@ -2853,8 +2922,7 @@ static void nudge_bpm(App *a, int deltaBpm)
         t = JAM_TEMPO_MIN;
     if (t > JAM_TEMPO_MAX)
         t = JAM_TEMPO_MAX;
-    jam_set_tempo(&a->clock, (unsigned int)t, app_now());
-    a->song.tempo = (unsigned short)t;
+    remember_bpm(a, (unsigned int)t);
 }
 
 static int knob_max(const App *a)
@@ -3050,6 +3118,7 @@ static void play_from_row(App *a, int row)
     }
     /* A one-step rewind is ignored as clock jitter. Clearing haveStep
        makes this row play on the next buffer. Transport is not stopped. */
+    a->engine.restartRows = 0;
     jam_reanchor(&a->clock,
         mia_mb_of_step((unsigned long)row, a->song.ch[a->ch].divIndex), now);
     if (!a->clock.running)
@@ -3133,10 +3202,18 @@ static long wav_play_frames(const App *a)
     unsigned int tempo;
     long frames;
     long cap;
+    int scene;
 
-    tempo = a->song.tempo;
+    scene = a->wavScene;
+    if (scene < 0)
+        scene = 0;
+    if (scene >= MIA_SCENES)
+        scene = MIA_SCENES - 1;
+    tempo = a->song.sceneTempo[scene];
     if (tempo < 2000u)
         tempo = 2000u;
+    if (tempo > 40000u)
+        tempo = 40000u;
     mb = (unsigned long long)wav_pass_mb(a) * (unsigned long long)a->wavLoops;
     frames = (long)((mb * 44100ULL * 6ULL) / (unsigned long long)tempo);
     cap = 44100L * 600L;
@@ -3256,6 +3333,12 @@ static void export_wav(App *a)
         return;
     }
     *copy = a->song;
+    copy->curScene = (unsigned char)scene;
+    copy->tempo = copy->sceneTempo[scene];
+    if (copy->tempo < 2000u)
+        copy->tempo = 2000u;
+    if (copy->tempo > 40000u)
+        copy->tempo = 40000u;
     for (c = 0; c < MIA_CHANNELS; c++) {
         int i;
         int pat;
@@ -4055,7 +4138,15 @@ static void write_project(App *a, const char *path)
 
     commit_digits(a);
     store_scene_mix(a);
-    a->song.tempo = (unsigned short)a->clock.tempo_x100;
+    {
+        int s;
+        unsigned int t;
+
+        s = heard_scene(a);
+        t = clamp_bpm(a->song.sceneTempo[s]);
+        a->song.sceneTempo[s] = (unsigned short)t;
+        a->song.tempo = (unsigned short)t;
+    }
     remember_project(a, path);
     paths_to_song(a);
     need = mia_song_bytes(&a->song);
@@ -4999,10 +5090,71 @@ static void load_scene_mix(App *a)
     }
 }
 
+/* The pattern window moved. Keep the cursor on the same screen line
+   by pointing it at whatever pattern row is now under that line. */
+static void hold_screen_cursor(App *a, int newTop)
+{
+    int screen;
+    int oldRow;
+    int n;
+
+    if (newTop < 0)
+        newTop = 0;
+    screen = a->row - a->top;
+    oldRow = a->row;
+    a->top = newTop;
+    if (!on_seq(a))
+        return;
+    n = edit_of(a)->length;
+    if (n < 1)
+        n = 1;
+    if (n > MIA_MAX_ROWS)
+        n = MIA_MAX_ROWS;
+    a->row = newTop + screen;
+    if (a->row < 0)
+        a->row = 0;
+    if (a->row >= n)
+        a->row = n - 1;
+    if (!a->visual)
+        return;
+    a->visRow += a->row - oldRow;
+    if (a->visRow < 0)
+        a->visRow = 0;
+    if (a->visRow >= n)
+        a->visRow = n - 1;
+}
+
+/* The scene that just became current plays from its first step.
+   The clock jumps back to step 0 and keeps running. Jam Sync owns
+   the clock, so that case only restarts the pattern row. */
+static void scene_from_top(App *a)
+{
+    int c;
+    unsigned long long now;
+    unsigned long mb;
+
+    a->engine.restartRows = 0;
+    if (a->jamOn && a->extClock) {
+        if (a->clock.running)
+            a->engine.restartRows = 1;
+        return;
+    }
+    now = app_now();
+    jam_reanchor(&a->clock, 0, now);
+    mb = jam_predict(&a->clock, now);
+    for (c = 0; c < MIA_CHANNELS; c++) {
+        a->song.ch[c].patOrigin = mia_step_of(mb, a->song.ch[c].divIndex);
+        a->engine.voice[c].haveStep = 0;
+        a->engine.voice[c].slideArm = -1;
+    }
+}
+
 static void launch_scene_at(App *a, int s, int when)
 {
     int c;
     int waiting;
+    int cut;
+    int live;
     char msg[80];
 
     if (s < 0)
@@ -5016,28 +5168,35 @@ static void launch_scene_at(App *a, int s, int when)
     a->song.curScene = (unsigned char)s;
     for (c = 0; c < MIA_CHANNELS && c < MIA_KITS; c++)
         a->song.ch[c].instrument = a->song.kit[s][c].instrument;
+    /* < and > cut straight to the scene and show line 0. , and .
+       still wait for the end of the pattern, which then starts at row 0. */
+    cut = when != 0;
+    live = a->clock.running ? 1 : 0;
     waiting = 0;
     for (c = 0; c < MIA_CHANNELS; c++) {
         queue_pattern(a, &a->song.ch[c], (int)a->song.scenePat[s][c],
-            a->clock.running ? 1 : 0, when, a->clock.running ? 0 : 1);
+            cut ? 0 : live, cut ? 0 : when, cut || !live);
         if (a->song.ch[c].nextPat < MIA_PATTERNS)
             waiting = 1;
     }
     if (a->clock.running && waiting) {
         a->engine.mixWait = 1;
         a->engine.mixWhen = when ? 1 : 0;
+        a->engine.restartRows = 0;
     } else {
         load_scene_mix(a);
         a->engine.mixWait = 0;
         a->engine.mixScene = s;
+        apply_scene_bpm(a);
+        scene_from_top(a);
     }
     if (a->clock.running && waiting) {
         if (when)
-            snprintf(msg, sizeof msg, "Scene %d on the next step", s + 1);
+            snprintf(msg, sizeof msg, "Scene %d on the next step, from the first step", s + 1);
         else
-            snprintf(msg, sizeof msg, "Scene %d at the end of the pattern", s + 1);
-    } else
-        snprintf(msg, sizeof msg, "Scene %d", s + 1);
+            snprintf(msg, sizeof msg, "Scene %d at the end of the pattern, from the first step", s + 1);
+    }     else
+        snprintf(msg, sizeof msg, "Scene %d from the first step", s + 1);
     hint(a, msg);
 }
 
@@ -5212,11 +5371,21 @@ static void move_scene(App *a, int dRow, int dCol)
 static void nudge_scene(App *a, int delta)
 {
     int v;
+    int t;
 
     commit_digits(a);
     if (a->row < 0 || a->row >= MIA_SCENES)
         return;
-    if (a->col < 0 || a->col >= MIA_CHANNELS)
+    if (a->col >= MIA_CHANNELS) {
+        t = (int)(a->song.sceneTempo[a->row] / 100U) + delta;
+        if (t < 20)
+            t = 20;
+        if (t > 400)
+            t = 400;
+        set_scene_bpm(a, a->row, (unsigned int)t * 100U);
+        return;
+    }
+    if (a->col < 0)
         return;
     v = (int)a->song.scenePat[a->row][a->col] + delta;
     if (v < 0)
@@ -7358,20 +7527,14 @@ static void dispatch(App *a, const KeyIn *k)
             toggle_local(a);
             return;
         }
-        if (ch == ',') {
-            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 0);
+        if (ch == ',' || ch == '<') {
+            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1,
+                (ch == '<' || shift) ? 1 : 0);
             return;
         }
-        if (ch == '.') {
-            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 0);
-            return;
-        }
-        if (ch == '<') {
-            launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 1);
-            return;
-        }
-        if (ch == '>') {
-            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 1);
+        if (ch == '.' || ch == '>') {
+            launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1,
+                (ch == '>' || shift) ? 1 : 0);
             return;
         }
         if (ch == ';') {
@@ -7622,6 +7785,8 @@ static void dispatch(App *a, const KeyIn *k)
         return;
     }
     if (k->kind == KEYIN_RETURN && on_scene(a)) {
+        if (a->col >= MIA_CHANNELS && a->digitN >= 2)
+            commit_digits(a);
         launch_scene_at(a, a->row, 0);
         return;
     }
@@ -7953,20 +8118,14 @@ static void dispatch(App *a, const KeyIn *k)
         add_row(a);
         return;
     }
-    if (ch == ',') {
-        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 0);
+    if (ch == ',' || ch == '<') {
+        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1,
+            (ch == '<' || shift) ? 1 : 0);
         return;
     }
-    if (ch == '.') {
-        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 0);
-        return;
-    }
-    if (ch == '<') {
-        launch_scene_at(a, a->scene <= 0 ? MIA_SCENES - 1 : a->scene - 1, 1);
-        return;
-    }
-    if (ch == '>') {
-        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1, 1);
+    if (ch == '.' || ch == '>') {
+        launch_scene_at(a, a->scene >= MIA_SCENES - 1 ? 0 : a->scene + 1,
+            (ch == '>' || shift) ? 1 : 0);
         return;
     }
     if (ch == ';') {
@@ -8605,7 +8764,7 @@ static void draw_scene(App *a, Screen *s, int y0, int height)
     int c;
     char line[96];
 
-    put_str(s, 0, y0, "sc   1   2   3   4   5   6   7   8", -1, 0);
+    put_str(s, 0, y0, "sc   1   2   3   4   5   6   7   8  bpm", -1, 0);
     if (height < 2)
         return;
     top = a->row - (height - 2);
@@ -8616,22 +8775,32 @@ static void draw_scene(App *a, Screen *s, int y0, int height)
     y = y0 + 1;
     for (n = top; n < MIA_SCENES && (y - y0) < height; n++) {
         int hx;
+        int hw;
+        int bpm;
 
-        snprintf(line, sizeof line, "%2d  %2d  %2d  %2d  %2d  %2d  %2d  %2d  %2d",
+        bpm = (int)(a->song.sceneTempo[n] / 100U);
+        if (n == a->row && a->col >= MIA_CHANNELS && a->digits >= 0)
+            bpm = a->digits;
+        snprintf(line, sizeof line, "%2d  %2d  %2d  %2d  %2d  %2d  %2d  %2d  %2d  %3d",
             n + 1,
             (int)a->song.scenePat[n][0] + 1, (int)a->song.scenePat[n][1] + 1,
             (int)a->song.scenePat[n][2] + 1, (int)a->song.scenePat[n][3] + 1,
             (int)a->song.scenePat[n][4] + 1, (int)a->song.scenePat[n][5] + 1,
-            (int)a->song.scenePat[n][6] + 1, (int)a->song.scenePat[n][7] + 1);
+            (int)a->song.scenePat[n][6] + 1, (int)a->song.scenePat[n][7] + 1,
+            bpm);
         hx = -1;
+        hw = 2;
         c = a->col;
         if (c < 0)
             c = 0;
-        if (c > 7)
-            c = 7;
-        if (n == a->row)
+        if (c >= MIA_CHANNELS) {
+            hx = 36;
+            hw = 3;
+        } else if (n == a->row)
             hx = 4 + c * 4;
-        put_str(s, 0, y, line, hx, n == a->row ? 2 : 0);
+        if (n != a->row)
+            hx = -1;
+        put_str(s, 0, y, line, hx, n == a->row ? hw : 0);
         y++;
     }
 }
@@ -8912,7 +9081,9 @@ static void follow_play(App *a)
         top = heard - a->visible;
     if (top < 0)
         top = 0;
-    a->top = top;
+    /* The playhead still owns the window. Only the cursor's pattern
+       row changes, so its highlight stays on the same screen line. */
+    hold_screen_cursor(a, top);
 }
 
 static void draw_seq(App *a, Screen *s, int y0, int height)
@@ -9397,8 +9568,8 @@ static const struct HelpRow *help_at(int i)
         {"u", "undo"},
         {"-", "remove a row"},
         {"=", "add a row"},
-        {", .", "scene at the end"},
-        {"< >", "scene next step"},
+        {", .", "scene at the end, from the top"},
+        {"< >", "scene from the top"},
         {"0 9", "pattern at the end"},
         {"[ ]", "division or sample slot"},
         {"s", "solo"},
@@ -10303,9 +10474,20 @@ void app_draw(App *app, Screen *screen)
         else if (on_chain(app))
             snprintf(line, sizeof line, "chain line %d  times 0 ends the list and it returns to line 1",
                 app->row + 1);
-        else if (on_scene(app))
-            snprintf(line, sizeof line, "scene %d  return queues it for the end of the longest pattern",
-                app->row + 1);
+        else if (on_scene(app)) {
+            int row;
+            int bpm;
+
+            row = app->row;
+            if (row < 0)
+                row = 0;
+            if (row >= MIA_SCENES)
+                row = MIA_SCENES - 1;
+            bpm = (int)(app->song.sceneTempo[row] / 100U);
+            snprintf(line, sizeof line,
+                "scene %d  bpm %d  return queues it. the bpm changes with the scene",
+                row + 1, bpm);
+        }
         else if (on_wav(app))
             snprintf(line, sizeof line,
                 "scene %d  %d loops  tail %ds  return writes %s",
@@ -10442,7 +10624,7 @@ App *app_new(void)
     a->knob = -1;
     a->keyOct = 4;
     a->field = 0;
-    a->followPlay = 1;
+    a->followPlay = 0;
     a->wavLoops = 1;
     a->wavTail = 6;
     a->wavPct = -1;

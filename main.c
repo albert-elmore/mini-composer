@@ -22,9 +22,9 @@ int main(int argc, char **argv)
             "ctrl-e opens wav export. Escape leaves it. g the kit. w its LFOs, e its envelopes, n the chain.\n"
             "Space continues from the marker. Ctrl-space starts at the cursor.\n"
             "Delete clears a field. Shift-delete clears the line.\n"
-            ", . queue a scene for the end of the longest pattern. < > change scene on the next step.\n"
+            ", . queue a scene for the end of the longest pattern. < > switch scene and start at the first step.\n"
             "; ' queue a pattern the same way. : \" change pattern on the next step.\n"
-            "Mute and solo stay with the scene.\n"
+            "Mute, solo, and tempo stay with the scene.\n"
             "ctrl-S opens save. Return edits the name, return leaves it, ctrl-S writes it.\n"
             "ctrl-n starts a new project. y accepts. ctrl-O opens, ctrl-S saves, ctrl-Q quits.\n");
         return 0;

@@ -401,6 +401,9 @@ static void expect_scene_overlap(void)
     song->ch[1].nextWhen = 0;
     song->curScene = 1;
     song->sceneMute[1][1] = 1;
+    song->sceneTempo[0] = 6000;
+    song->sceneTempo[1] = 9000;
+    song->tempo = 6000;
     song->kit[0][0].used = 1;
     song->kit[0][0].instrument = MIA_SINE;
     song->kit[1][0].used = 1;
@@ -414,9 +417,11 @@ static void expect_scene_overlap(void)
     expect(e->voice[0].alive && !e->voice[0].tail, "first note is playing", NULL);
     expect(song->ch[0].playPat == 0, "pattern waits", NULL);
     expect(song->ch[1].mute == 0, "mute waits with the scene", NULL);
+    expect(song->tempo == 6000, "bpm waits with the scene", NULL);
     mia_render(e, out, 20000, &pos, 6000, 4, 1);
     expect(song->ch[0].playPat == 1 && song->ch[0].editPat == 1, "pattern landed", NULL);
     expect(song->ch[1].mute == 1, "mute lands with the scene", NULL);
+    expect(song->tempo == 9000 && e->tempoLatch == 9000, "bpm lands with the scene", NULL);
     expect(e->voice[0].alive && !e->voice[0].tail, "new note starts", NULL);
     expect(e->voice[0].curNoteQ8 >= 72 * 256 && e->voice[0].curNoteQ8 < 73 * 256,
         "new note is its own pitch", NULL);
@@ -440,6 +445,51 @@ static void expect_scene_overlap(void)
 
 /* The same pattern on two scenes still lets a monophonic note finish
    on the instrument it started with. */
+static void expect_scene_bpm_file(void)
+{
+    MiaSong *song;
+    MiaSong *back;
+    unsigned char *buf;
+    short *got[MIA_CHANNELS];
+    unsigned long frames[MIA_CHANNELS];
+    unsigned char chans[MIA_CHANNELS];
+    long need;
+    char err[80];
+    int i;
+
+    song = (MiaSong *)calloc(1, sizeof *song);
+    back = (MiaSong *)calloc(1, sizeof *back);
+    expect(song != NULL && back != NULL, "scene bpm song", NULL);
+    if (song == NULL || back == NULL) {
+        free(song);
+        free(back);
+        return;
+    }
+    mia_song_init(song);
+    song->sceneTempo[0] = 10000;
+    song->sceneTempo[2] = 14000;
+    song->tempo = 10000;
+    song->curScene = 2;
+    need = mia_song_bytes(song);
+    buf = need > 0 ? (unsigned char *)malloc((size_t)need) : NULL;
+    expect(buf != NULL && mia_song_export(song, buf, need) == 0, "scene bpm save", NULL);
+    err[0] = 0;
+    for (i = 0; i < MIA_CHANNELS; i++)
+        got[i] = NULL;
+    if (buf != NULL)
+        mia_song_sample_frames(buf, need, frames, chans, err, (int)sizeof err);
+    expect(buf != NULL
+            && mia_song_import(back, buf, need, got, err, (int)sizeof err) == 0,
+        err[0] ? err : "scene bpm open", NULL);
+    expect(back->sceneTempo[0] == 10000, "scene 1 bpm saved", NULL);
+    expect(back->sceneTempo[2] == 14000, "scene 3 bpm saved", NULL);
+    expect(back->sceneTempo[1] == 6000, "other scenes keep their bpm", NULL);
+    expect(back->tempo == 14000, "open scene owns the tempo", NULL);
+    free(buf);
+    free(back);
+    free(song);
+}
+
 static void expect_same_pattern_instruments(void)
 {
     MiaSong *song;
@@ -498,6 +548,232 @@ static void expect_same_pattern_instruments(void)
     free(song);
 }
 
+static unsigned long heard_row(const MiaSong *song, const MiaClockPos *pos)
+{
+    unsigned long step;
+
+    step = mia_step_of((unsigned long)(pos->mb_q16 >> 16), song->ch[0].divIndex);
+    return mia_heard_row(&song->ch[0], step);
+}
+
+static void put_run_note(MiaStep *st, int note)
+{
+    st->note = (unsigned char)note;
+    st->amp = 200;
+    st->dur = 2000;
+}
+
+/* Play until channel 1 is on row, or give up. 4/1 at 60 bpm is one step
+   every quarter second, so a few thousand frames stay inside one step. */
+static int render_until_row(MiaEngine *e, MiaSong *song, short *out, MiaClockPos *pos, int row)
+{
+    int guard;
+
+    for (guard = 0; guard < 40; guard++) {
+        mia_render(e, out, 4000, pos, 6000, 4, 1);
+        if ((int)heard_row(song, pos) >= row)
+            return 1;
+    }
+    return 0;
+}
+
+static int render_until_pat(MiaEngine *e, MiaSong *song, short *out, MiaClockPos *pos, int pat)
+{
+    int guard;
+
+    for (guard = 0; guard < 20; guard++) {
+        mia_render(e, out, 4000, pos, 6000, 4, 1);
+        if ((int)song->ch[0].playPat == pat)
+            return 1;
+    }
+    return 0;
+}
+
+static void fill_two_patterns(MiaSong *song)
+{
+    int i;
+
+    song->ch[0].pat[0].length = 16;
+    song->ch[0].pat[1].length = 16;
+    for (i = 0; i < 5; i++) {
+        put_run_note(&song->ch[0].pat[0].step[i], 60 + i);
+        put_run_note(&song->ch[0].pat[1].step[i], 72 + i);
+    }
+}
+
+/* Toggling scenes starts the new scene at row 0. A pattern change on the
+   next step still continues at the row it lands on. */
+static void expect_scene_starts_at_top(void)
+{
+    MiaSong *song;
+    MiaEngine *e;
+    short *out;
+    MiaClockPos pos;
+    char msg[80];
+    unsigned long row;
+
+    song = (MiaSong *)calloc(1, sizeof *song);
+    e = (MiaEngine *)calloc(1, sizeof *e);
+    out = (short *)calloc(80000, sizeof(short));
+    expect(song != NULL && e != NULL && out != NULL, "scene start engine", NULL);
+    if (song == NULL || e == NULL || out == NULL) {
+        free(song);
+        free(e);
+        free(out);
+        return;
+    }
+    mia_song_init(song);
+    fill_two_patterns(song);
+    mia_engine_init(e, song, NULL);
+    memset(&pos, 0, sizeof pos);
+    expect(render_until_row(e, song, out, &pos, 3), "scene start reached row 3", NULL);
+    row = heard_row(song, &pos);
+    snprintf(msg, sizeof msg, "scene start is on row 3 (heard %lu)", row);
+    expect(row == 3, msg, NULL);
+    song->curScene = 1;
+    song->ch[0].nextPat = 1;
+    song->ch[0].nextWhen = 1;
+    e->mixWait = 1;
+    e->mixWhen = 1;
+    e->mixScene = 0;
+    expect(render_until_pat(e, song, out, &pos, 1), "scene start pattern landed", NULL);
+    row = heard_row(song, &pos);
+    snprintf(msg, sizeof msg, "new scene plays row 0 (heard %lu)", row);
+    expect(row == 0 && e->voice[0].soundRow == 0, msg, NULL);
+    expect(e->voice[0].alive && e->voice[0].curNoteQ8 >= 72 * 256
+            && e->voice[0].curNoteQ8 < 73 * 256,
+        "new scene plays its first note", NULL);
+
+    mia_song_init(song);
+    fill_two_patterns(song);
+    mia_engine_init(e, song, NULL);
+    memset(&pos, 0, sizeof pos);
+    expect(render_until_row(e, song, out, &pos, 3), "same pattern reached row 3", NULL);
+    e->restartRows = 1;
+    mia_render(e, out, 1000, &pos, 6000, 4, 1);
+    row = heard_row(song, &pos);
+    snprintf(msg, sizeof msg, "same pattern restarts at row 0 (heard %lu)", row);
+    expect(row == 0 && e->voice[0].soundRow == 0, msg, NULL);
+    expect(e->voice[0].curNoteQ8 >= 60 * 256 && e->voice[0].curNoteQ8 < 61 * 256,
+        "same pattern replays its first note", NULL);
+
+    mia_song_init(song);
+    fill_two_patterns(song);
+    mia_engine_init(e, song, NULL);
+    memset(&pos, 0, sizeof pos);
+    expect(render_until_row(e, song, out, &pos, 3), "pattern next step reached row 3", NULL);
+    song->ch[0].nextPat = 1;
+    song->ch[0].nextWhen = 1;
+    expect(render_until_pat(e, song, out, &pos, 1), "pattern next step landed", NULL);
+    row = heard_row(song, &pos);
+    snprintf(msg, sizeof msg, "pattern next step keeps the row (heard %lu)", row);
+    expect(row == 4 && e->voice[0].soundRow == 4, msg, NULL);
+    expect(e->voice[0].curNoteQ8 >= 76 * 256 && e->voice[0].curNoteQ8 < 77 * 256,
+        "pattern next step plays that row", NULL);
+
+    free(out);
+    free(e);
+    free(song);
+}
+
+static int pattern_row_at(const Screen *s, int y)
+{
+    char line[256];
+    int n;
+    int i;
+
+    if (y < 0)
+        return -1;
+    screen_row(s, y, line, (int)sizeof line);
+    i = 0;
+    while (line[i] == ' ')
+        i++;
+    if (line[i] < '0' || line[i] > '9')
+        return -1;
+    n = 0;
+    while (line[i] >= '0' && line[i] <= '9') {
+        n = n * 10 + (line[i] - '0');
+        i++;
+    }
+    return n;
+}
+
+/* The note cell is reversed. On the playhead row the cell is the one that is not. */
+static int cursor_y(const Screen *s)
+{
+    int y;
+
+    for (y = 0; y < s->rows; y++) {
+        int cell;
+        int gutter;
+
+        cell = screen_rev(s, 5, y);
+        gutter = screen_rev(s, 0, y);
+        if (cell && !gutter)
+            return y;
+        if (gutter && !cell)
+            return y;
+    }
+    return -1;
+}
+
+/* Follow scrolls the pattern under a cursor that stays on its screen line.
+   < and > show line 0 and play from there, without moving that cursor. */
+static void expect_cursor_holds(void)
+{
+    App *app;
+    Screen screen;
+    KeyIn k;
+    int i;
+    int y;
+    int row;
+    int under;
+
+    app = app_new();
+    expect(app != NULL, "cursor app", NULL);
+    if (app == NULL)
+        return;
+    screen_open(&screen, 140, 40);
+    for (i = 0; i < 80; i++) {
+        k = ch_key('=');
+        app_key(app, &k);
+    }
+    k = ch_key('R');
+    app_key(app, &k);
+    k = ch_key('k');
+    app_key(app, &k);
+    k = ch_key('k');
+    app_key(app, &k);
+    k = ch_key(']');
+    app_key(app, &k);
+    k = ch_key(']');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(has(&screen, "8/1"), "faster division", &screen);
+    y = cursor_y(&screen);
+    row = pattern_row_at(&screen, y);
+    expect(y >= 0 && row == 2, "cursor starts on row 2", &screen);
+    k = ch_key('f');
+    app_key(app, &k);
+    k = ch_key(' ');
+    k.shift = 1;
+    app_key(app, &k);
+    usleep(3000000);
+    app_draw(app, &screen);
+    under = pattern_row_at(&screen, y);
+    expect(cursor_y(&screen) == y, "cursor stays put while the page scrolls", &screen);
+    expect(under > 2, "pattern moved under the cursor", &screen);
+    k = ch_key('>');
+    app_key(app, &k);
+    app_draw(app, &screen);
+    expect(cursor_y(&screen) == y, "cursor stays put on the scene change", &screen);
+    expect(pattern_row_at(&screen, y) == row, "scene change keeps the cursor's screen line", &screen);
+    expect(has(&screen, "  0 >"), "scene plays line 0", &screen);
+    expect(has(&screen, "from the first step"), "scene starts at the beginning", &screen);
+    screen_close(&screen);
+    app_free(app);
+}
+
 int main(void)
 {
     App *app;
@@ -513,7 +789,10 @@ int main(void)
     expect_wav_decode();
     expect_stereo_play();
     expect_scene_overlap();
+    expect_scene_bpm_file();
     expect_same_pattern_instruments();
+    expect_scene_starts_at_top();
+    expect_cursor_holds();
     if (mkdtemp(dir) == NULL) {
         fprintf(stderr, "FAIL temp dir\n");
         return 1;
@@ -668,10 +947,11 @@ int main(void)
     expect(has(&screen, "Follow playhead"), "settings page", &screen);
     expect(has(&screen, "Project Settings"), "settings title", &screen);
     expect(has(&screen, "SET"), "settings page name", &screen);
+    expect(has(&screen, "off"), "follow starts off", &screen);
     k = kind_key(KEYIN_RETURN, 0);
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "off"), "follow toggled off", &screen);
+    expect(has(&screen, "on"), "follow toggled on", &screen);
     k = kind_key(KEYIN_ESCAPE, 0);
     app_key(app, &k);
     k = ch_key('k');
@@ -794,11 +1074,14 @@ int main(void)
     expect(has(&screen, "scene  2"), "next scene", &screen);
     expect(!has(&screen, "MUTE"), "scene 2 is not muted", &screen);
     expect(!has(&screen, "SOLO"), "scene 2 is not solo", &screen);
+    expect(has(&screen, "60.00"), "scene 2 brings its bpm", &screen);
+    expect(!has(&screen, "61.00"), "scene 1 bpm left with the scene", &screen);
     k = ch_key('<');
     app_key(app, &k);
     app_draw(app, &screen);
     expect(has(&screen, "MUTE"), "mute returns with the scene", &screen);
     expect(has(&screen, "SOLO"), "solo returns with the scene", &screen);
+    expect(has(&screen, "61.00"), "scene 1 bpm returns", &screen);
     k = ch_key('m');
     app_key(app, &k);
     k = ch_key('s');
@@ -906,11 +1189,11 @@ int main(void)
     k = ch_key('f');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "Follow playhead"), "f follows the playhead", &screen);
+    expect(has(&screen, "Stick to cursor"), "f sticks to the cursor", &screen);
     k = ch_key('f');
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "Stick to cursor"), "f sticks to the cursor", &screen);
+    expect(has(&screen, "Follow playhead"), "f follows the playhead", &screen);
     k = ch_key('e');
     app_key(app, &k);
     app_draw(app, &screen);
@@ -1106,15 +1389,13 @@ int main(void)
     expect(has(&screen, "play 1 next 2"), "scene waits for the pattern", &screen);
     expect(has(&screen, "at the end"), "scene queues to the end", &screen);
     k = ch_key('>');
+    k.shift = 1;
     app_key(app, &k);
     app_draw(app, &screen);
-    expect(has(&screen, "play 1 next 3"), "next scene is queued", &screen);
-    expect(has(&screen, "next step"), "scene changes on the next step", &screen);
-    usleep(400000);
-    app_audio_fill(app, audio, 4000);
-    app_draw(app, &screen);
-    expect(!has(&screen, "play 1 next"), "old scene stopped", &screen);
-    expect(has(&screen, "scene 3"), "scene landed on the next step", &screen);
+    expect(!has(&screen, "play 1 next"), "shift > does not queue", &screen);
+    expect(has(&screen, "from the first step"), "shift > starts at the top", &screen);
+    expect(has(&screen, "scene 3"), "shift > landed on the scene", &screen);
+    expect(has(&screen, "  0 >"), "shift > plays the first step", &screen);
     free(audio);
     k = ch_key(' ');
     app_key(app, &k);

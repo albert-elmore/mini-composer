@@ -1004,6 +1004,7 @@ void mia_song_init(MiaSong *song)
     for (g = 0; g < MIA_GROUPS; g++)
         song->groupPoly[g] = 1;
     for (i = 0; i < MIA_SCENES; i++) {
+        song->sceneTempo[i] = song->tempo;
         for (p = 0; p < MIA_CHANNELS; p++)
             song->scenePat[i][p] = (unsigned char)i;
     }
@@ -2483,6 +2484,20 @@ void mia_hold_tails(MiaEngine *e, int c)
     }
 }
 
+/* Row 0 of the pattern that is already current, on this step. */
+static void arm_row_restart(MiaEngine *e, unsigned long mb)
+{
+    int c;
+
+    for (c = 0; c < MIA_CHANNELS; c++) {
+        MiaChannel *ch;
+
+        ch = &e->song->ch[c];
+        ch->patOrigin = mia_step_of(mb, ch->divIndex);
+        e->voice[c].haveStep = 0;
+    }
+}
+
 static void take_scene_mix(MiaEngine *e)
 {
     int s;
@@ -2501,8 +2516,9 @@ static void take_scene_mix(MiaEngine *e)
 
 /* Queued patterns used to land on each track's own wrap, so a short
    track changed while a longer one kept triggering the old scene.
-   Every waiting track now lands together. */
-static void release_queues(MiaEngine *e, unsigned long mb)
+   Every waiting track now lands together. Returns 1 when the queued
+   scene's mute, solo, and tempo should take over on this step. */
+static int release_queues(MiaEngine *e, unsigned long mb)
 {
     MiaChannel *refCh;
     MiaVoice *refV;
@@ -2514,25 +2530,27 @@ static void release_queues(MiaEngine *e, unsigned long mb)
     int wrapped;
     int c;
     int any;
+    int landed;
 
     e->freshQueue = 0;
+    landed = 0;
     any = 0;
     for (c = 0; c < MIA_CHANNELS; c++) {
         if (e->song->ch[c].nextPat < MIA_PATTERNS)
             any = 1;
     }
     if (!any)
-        return;
+        return 0;
     ref = queue_ref(e->song);
     refCh = &e->song->ch[ref];
     refV = &e->voice[ref];
     step = mia_step_of(mb, refCh->divIndex);
     if (!refV->haveStep)
-        return;
+        return 0;
     if (step == refV->stepIndex)
-        return;
+        return 0;
     if (step < refV->stepIndex && refV->stepIndex - step <= 1)
-        return;
+        return 0;
     length = play_len(refCh);
     prevRow = full_row(refCh, refV->stepIndex, length);
     nowRow = full_row(refCh, step, length);
@@ -2571,8 +2589,15 @@ static void release_queues(MiaEngine *e, unsigned long mb)
             e->voice[c].haveStep = 0;
         }
     }
-    if (e->mixWait && (e->mixWhen || wrapped))
+    if (e->mixWait && (e->mixWhen || wrapped)) {
         take_scene_mix(e);
+        landed = 1;
+        /* The scene's own patterns start together at the first step.
+           A pattern change that is not a scene keeps the row it landed on
+           when it was queued for the next step. */
+        arm_row_restart(e, mb);
+    }
+    return landed;
 }
 
 /* A rewind back to the top restarts the pattern that is already playing.
@@ -3260,25 +3285,47 @@ static long apply_filter(MiaVoice *v, long x, int extraHz, int ear)
     return y;
 }
 
-static void latch_tempo(MiaEngine *e, int bpm, unsigned int *tempo,
+static void apply_render_tempo(MiaEngine *e, unsigned int t, unsigned int *tempo,
     unsigned int *quot, unsigned int *rem)
 {
-    unsigned int t;
     unsigned long long num;
 
-    if (e->tempoLock)
-        return;
-    if (bpm < 20)
-        bpm = 20;
-    if (bpm > 255)
-        bpm = 255;
-    t = (unsigned int)bpm * 100u;
+    if (t < 2000u)
+        t = 2000u;
+    if (t > 40000u)
+        t = 40000u;
     e->song->tempo = (unsigned short)t;
     e->renderTempo = t;
     *tempo = t;
     num = (unsigned long long)t << 16;
     *quot = (unsigned int)(num / 264600ULL);
     *rem = (unsigned int)(num % 264600ULL);
+}
+
+static void latch_tempo(MiaEngine *e, int bpm, unsigned int *tempo,
+    unsigned int *quot, unsigned int *rem)
+{
+    if (e->tempoLock)
+        return;
+    if (bpm < 20)
+        bpm = 20;
+    if (bpm > 255)
+        bpm = 255;
+    apply_render_tempo(e, (unsigned int)bpm * 100u, tempo, quot, rem);
+}
+
+/* The BPM stored on the scene that just became current. A later BPM
+   command in this same step can still replace it for the live clock. */
+static void latch_scene_tempo(MiaEngine *e, unsigned int *tempo,
+    unsigned int *quot, unsigned int *rem)
+{
+    int s;
+
+    if (e->tempoLock || e->song == 0)
+        return;
+    s = clamp_scene((int)e->song->curScene);
+    apply_render_tempo(e, e->song->sceneTempo[s], tempo, quot, rem);
+    e->song->sceneTempo[s] = e->song->tempo;
 }
 
 static long sat_sample(long x)
@@ -3691,7 +3738,12 @@ void mia_render(MiaEngine *e, short *interleaved, int frames,
             e->haveMb = 1;
             e->lastMb = mb;
             bpmPick = -1;
-            release_queues(e, mb);
+            if (release_queues(e, mb))
+                latch_scene_tempo(e, &tempo, &quot, &rem);
+            if (e->restartRows) {
+                arm_row_restart(e, mb);
+                e->restartRows = 0;
+            }
             scene = playing_scene(e);
             for (c = 0; c < MIA_CHANNELS; c++)
                 consider_step(e, c, mb, snap[scene][c], snapN[scene][c],
@@ -4807,6 +4859,8 @@ long mia_song_bytes(const MiaSong *song)
             return -1;
         n += extra;
     }
+    /* Version 25: BPM for every scene. */
+    n += (long)MIA_SCENES * 2L;
     return n;
 }
 
@@ -4827,7 +4881,7 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
     n = 0;
     if (!wr_u32(dst, cap, &n, 0x4D696153UL))
         return -1;
-    if (!wr_u16(dst, cap, &n, 24))
+    if (!wr_u16(dst, cap, &n, 25))
         return -1;
     if (!wr_u8(dst, cap, &n, song->master))
         return -1;
@@ -5185,6 +5239,17 @@ int mia_song_export(const MiaSong *song, unsigned char *dst, long cap)
     }
     if (!emit_later_scenes(song, dst, cap, &n, 0))
         return -1;
+    for (i = 0; i < MIA_SCENES; i++) {
+        unsigned int t;
+
+        t = song->sceneTempo[i];
+        if (t < 2000u)
+            t = 2000u;
+        if (t > 40000u)
+            t = 40000u;
+        if (!wr_u16(dst, cap, &n, t))
+            return -1;
+    }
     if (n != need)
         return -1;
     return 0;
@@ -5478,7 +5543,7 @@ static int read_header(MiaSong *dst, const unsigned char *src, long size,
         file_err(err, errLen, "Not a MIA SEQ file");
         return -1;
     }
-    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 24) {
+    if (!rd_u16(src, size, &n, &u) || u < 1 || u > 25) {
         file_err(err, errLen, "That file is from a newer MIA SEQ");
         return -1;
     }
@@ -6334,6 +6399,37 @@ int mia_song_import(MiaSong *dst, const unsigned char *src, long size,
         }
     } else
         clone_scene_kits(dst);
+    if (size >= 6 && ((src[4] << 8) | src[5]) >= 25) {
+        int si;
+        unsigned int t;
+        int sc;
+
+        for (si = 0; si < MIA_SCENES; si++) {
+            if (!rd_u16(src, size, &at, &t))
+                return -1;
+            if (t < 2000u)
+                t = 2000u;
+            if (t > 40000u)
+                t = 40000u;
+            dst->sceneTempo[si] = (unsigned short)t;
+        }
+        sc = (int)dst->curScene;
+        if (sc < 0 || sc >= MIA_SCENES)
+            sc = 0;
+        dst->tempo = dst->sceneTempo[sc];
+    } else {
+        int si;
+        unsigned int t;
+
+        t = dst->tempo;
+        if (t < 2000u)
+            t = 2000u;
+        if (t > 40000u)
+            t = 40000u;
+        for (si = 0; si < MIA_SCENES; si++)
+            dst->sceneTempo[si] = (unsigned short)t;
+        dst->tempo = (unsigned short)t;
+    }
     adopt_track_kits(dst);
     return 0;
 }

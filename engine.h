@@ -52,8 +52,12 @@
  *   and starts it at row 0. Notes already sounding finish and overlap
  *   that next pattern. A scene is a pattern number for every track,
  *   plus that scene's own instrument on every track. Launching one
- *   queues those patterns, and its mute and solo, the same way. They
- *   change together when the queue lands. A note that is still
+ *   queues those patterns, and its mute, solo, and tempo, the same way.
+ *   They change together when the queue lands. A new scene starts at
+ *   row 0, on the next step or at the end of the pattern. A pattern
+ *   queued on its own for the next step keeps the row. Each scene stores its
+ *   own BPM. A BPM command can still move the clock while that scene
+ *   plays. The next scene brings its own BPM back. A note that is still
  *   sustaining keeps the instrument it started with until it ends.
  *
  * Mute group
@@ -320,7 +324,8 @@ typedef struct MiaSong {
     MiaEnv env[MIA_ENVS];
     unsigned char master;       /* 0..255, audio taper */
     unsigned short slideMs;     /* 0..2000, not used for master */
-    unsigned short tempo;       /* BPM times 100, 2000..40000 */
+    unsigned short tempo;       /* live BPM times 100, 2000..40000 */
+    unsigned short sceneTempo[MIA_SCENES]; /* BPM times 100 stored on each scene */
     unsigned char groupPoly[MIA_GROUPS];          /* voices allowed in mute group 1..8 */
     unsigned char scenePat[MIA_SCENES][MIA_CHANNELS]; /* pattern index per track */
     unsigned char curScene;     /* scene last launched, 0..15 */
@@ -447,7 +452,8 @@ typedef struct MiaEngine {
     short dlyR[MIA_SCENES][MIA_CHANNELS][MIA_DLY_LEN];
     unsigned int dlyPos[MIA_SCENES][MIA_CHANNELS];
     int freshQueue;             /* a shared pattern switch just landed this step */
-    int mixWait;                /* mute and solo still belong to mixScene */
+    int restartRows;            /* the next grid point plays every track from row 0 */
+    int mixWait;                /* mute, solo, and tempo still belong to mixScene */
     int mixWhen;                /* 0 at the pattern end, 1 on the next step */
     int mixScene;
 } MiaEngine;
@@ -521,7 +527,7 @@ int mia_wav_start_index(unsigned long frames, int p4);
 int mia_wav_start_percent(int p4);
 int mia_db10_from_mean_square(unsigned long long meanSquare);
 
-/* Project file. Big-endian, magic 'MiaS', version 24. Samples are included.
+/* Project file. Big-endian, magic 'MiaS', version 25. Samples are included.
    Versions 1 through 10 are still read. Their sustain and duration bytes
    are converted to milliseconds. Version 4 stored 16 LFOs; the first 4
    are kept. Version 11 stores three command columns, 16 patterns per
@@ -543,6 +549,8 @@ int mia_db10_from_mean_square(unsigned long long meanSquare);
    Version 24 stores each scene's instruments. Older files copy
    the saved instruments onto every scene. A later edit belongs
    to the scene that was open.
+   Version 25 stores a BPM for every scene. Older files use the
+   saved tempo on every scene. Opening a scene uses its BPM.
    Older files open as one voice and no kit.
    Older files open as pattern 1 on every track.
    mia_song_bytes returns -1 if a sample is longer than 30 seconds.
